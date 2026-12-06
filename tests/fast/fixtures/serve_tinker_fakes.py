@@ -24,6 +24,7 @@ async def tinker_startup(monkeypatch: pytest.MonkeyPatch, tmp_path) -> AsyncIter
         train_backend="megatron",
         megatron_to_hf_mode="bridge",
         ref_load=None,
+        ref_ckpt_step=None,
         no_load_optim=None,
         no_load_rng=None,
         finetune=None,
@@ -63,6 +64,15 @@ async def tinker_startup(monkeypatch: pytest.MonkeyPatch, tmp_path) -> AsyncIter
             }
         ),
         sglang=SimpleNamespace(common_value={"context_length": None}.__getitem__),
+        tinker_training_mode="lora",
+        tinker_sampler_drain_timeout_s=300.0,
+        colocate=False,
+        offload_train=False,
+        offload_rollout=False,
+        offload_rollout_level=("kv_cache", "weight"),
+        colocate_memory_peak_device="cpu",
+        pause_generation_mode="retract",
+        use_dynamic_batch_size=True,
         tinker_server_host="127.0.0.1",
         tinker_server_port=10613,
     )

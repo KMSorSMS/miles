@@ -90,6 +90,29 @@ def validate_create_model(payload: dict) -> None:
     validate_plain_adam("optimizer_config", request.optimizer_config, tinker_types.AdamOptimizerConfig)
 
 
+def validate_unload_model(payload: dict) -> None:
+    validate_against_sdk(tinker_types.UnloadModelRequest, payload)
+
+
+def decode_create_via_load_weights(payload: dict) -> dict:
+    request = validate_against_sdk(tinker_types.LoadWeightsRequest, payload)
+    if request.session_id is None or request.model_seq_id is None:
+        raise UserInputError("create-via-load requires session_id and model_seq_id")
+    if request.model_id is not None or request.seq_id is not None:
+        raise UserInputError("create-via-load must not specify model_id or seq_id")
+    if request.optimizer_config is not None:
+        validate_plain_adam("optimizer_config", request.optimizer_config, tinker_types.AdamOptimizerConfig)
+    return {
+        "session_id": request.session_id,
+        "model_seq_id": request.model_seq_id,
+        "base_model": request.base_model,
+        "user_metadata": request.user_metadata,
+        "path": request.path,
+        "optimizer": request.optimizer,
+        "weights_access_token": request.weights_access_token,
+    }
+
+
 def validate_sample_options(request) -> None:
     """Reject sampling options the gateway does not serve instead of sampling without them."""
     unsupported = {
@@ -145,6 +168,10 @@ def _decode_command(op: str, payload: dict, decoded: dict) -> tuple[str, dict]:
         validate_save_options(request.ttl_seconds, request.user_metadata)
         return op, decoded | {"name": request.path, "overwrite": request.overwrite, "ttl_seconds": request.ttl_seconds}
     if op == "load_state":
+        if request.model_id is None or request.seq_id is None:
+            raise UserInputError(
+                "load_weights requires model_id and seq_id (or session_id and model_seq_id to create a model)"
+            )
         if request.optimizer_config is not None:
             raise UserInputError(
                 "optimizer_config is not supported: this gateway does not create models via load_weights"
@@ -281,6 +308,8 @@ def render_result(result: dict) -> dict:
         return rendered
     if op == "create_model":
         return {"type": "create_model", "model_id": result["model_id"]}
+    if op == "unload_model":
+        return {"type": "unload_model", "model_id": result["model_id"]}
     if op == "save_state":
         return {"type": "save_weights", "path": result["path"]}
     if op == "save_weights_for_sampler":
@@ -291,7 +320,12 @@ def render_result(result: dict) -> dict:
     if op == "save_weights_external":
         return {"type": "save_weights_external", "path": result["path"], "size_bytes": result["size_bytes"]}
     if op == "load_state":
-        return {"type": "load_weights"}
+        rendered = {"type": "load_weights"}
+        if "path" in result:
+            rendered["path"] = result["path"]
+        if "model_id" in result:
+            rendered["model_id"] = result["model_id"]
+        return rendered
     if op == "optim_step":
         return {"type": "optim_step", "metrics": result["metrics"]}
     raise AssertionError(f"unrenderable result op {op!r}")

@@ -50,6 +50,15 @@ _TRAINER_ACTOR_CLASSES = {
     "torchtitan": "miles.backends.torchtitan_utils.actor.TorchtitanTrainRayActor",
 }
 
+
+def _resolve_trainer_worker_class(config: TrainerConfig) -> str:
+    if config.train_backend == "megatron" and config.trainer_role == ACTOR_ROLE:
+        if is_multi_lora_enabled(config):
+            return "miles.backends.megatron_utils.lora.actor.MultiLoRATrainRayActor"
+        if config.tinker_training_mode == "full_ft":
+            return "miles.backends.megatron_utils.tinker_actor.TinkerFullFTTrainRayActor"
+    return _TRAINER_ACTOR_CLASSES[config.train_backend]
+
 _NUM_GPUS_PER_TRAINER_WORKER = 0.4
 
 
@@ -162,13 +171,7 @@ class TrainerSpec(BaseServeSpec):
                 DEFAULT_RPC_PORT_INFO,
             ],
             partial_static_meta=StaticMeta(values=dict(role=config.trainer_role), include_cell_index=True),
-            worker_class=(
-                "miles.backends.megatron_utils.lora.actor.MultiLoRATrainRayActor"
-                if config.train_backend == "megatron"
-                and config.trainer_role == ACTOR_ROLE
-                and is_multi_lora_enabled(config)
-                else _TRAINER_ACTOR_CLASSES[config.train_backend]
-            ),
+            worker_class=_resolve_trainer_worker_class(config),
             concurrency_groups=TRAINER_CONCURRENCY_GROUPS if config.use_fault_tolerance else None,
         )
 

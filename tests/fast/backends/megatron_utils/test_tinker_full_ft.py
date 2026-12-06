@@ -1,0 +1,344 @@
+"""Fast CPU unit tests for Track 1 Megatron Full-FT Tinker helpers."""
+
+import json
+import math
+from argparse import Namespace
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from miles.backends.megatron_utils.megatron_config import resolve_args_checkpoint_load
+from miles.backends.training_utils.loss import objective as objective_mod
+from miles.ray.specs.train import ACTOR_ROLE, CRITIC_ROLE, _resolve_trainer_worker_class
+
+
+class TestObjectiveTinkerNormalizer:
+    def test_loss_normalizer_is_one_for_tinker_loss_fn_without_multi_lora(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(
+            objective_mod,
+            "get_parallel_state",
+            lambda: SimpleNamespace(
+                cp=SimpleNamespace(size=1),
+                intra_dp=SimpleNamespace(size=2),
+                intra_dp_cp=SimpleNamespace(size=2),
+                is_ulysses_cp=False,
+            ),
+        )
+        monkeypatch.setattr(
+            objective_mod,
+            "get_loss_function",
+            lambda args, loss_fn=None: (
+                lambda _args, _batch, _logits, _reducer: (
+                    torch.tensor(3.0, requires_grad=True),
+                    {"loss": torch.tensor(3.0), "per_datum": [{"loss": 3.0}]},
+                )
+            ),
+        )
+        args = SimpleNamespace(
+            multi_lora=False,
+            multi_lora_n_adapters=0,
+            allgather_cp=False,
+            use_dynamic_global_batch_size=True,
+            true_on_policy_mode=False,
+            enable_mtp_training=False,
+            loss_type="policy_loss",
+            recompute_loss_function=False,
+            backend=SimpleNamespace(global_batch_size=16, calculate_per_token_loss=False),
+        )
+        batch = {
+            "loss_fn": "cross_entropy",
+            "dynamic_global_batch_size": 8,
+            "loss_masks": [torch.tensor([1, 1])],
+            "response_lengths": [2],
+        }
+        loss, num_elems, out = objective_mod.loss_function(
+            args, batch, num_microbatches=2, logits=torch.zeros(1, 4), apply_megatron_loss_scaling=True
+        )
+        # loss = 3.0 * num_microbatches(2) / normalizer(1) * intra_dp_cp(2) = 12.0 (NOT divided by 8!)
+        assert float(loss) == pytest.approx(12.0)
+        assert num_elems == 1
+        assert out["per_datum"] == [{"loss": 3.0}]
+
+
+class TestMegatronConfigRawServeFallback:
+    @pytest.mark.parametrize(
+        "entry,ref_load,expected_load",
+        [
+            ("serve", None, "/models/qwen"),
+            ("serve", "/models/qwen_torch_dist", "/models/qwen_torch_dist"),
+            ("train", None, None),
+        ],
+    )
+    def test_raw_mode_serve_falls_back_to_hf_checkpoint_when_ref_load_absent(
+        self, entry: str, ref_load: str | None, expected_load: str | None
+    ) -> None:
+        args = Namespace(
+            entry=entry,
+            megatron_to_hf_mode="raw",
+            load=None,
+            ref_load=ref_load,
+            ref_ckpt_step=None,
+            hf_checkpoint="/models/qwen",
+            start_rollout_id=None,
+            no_load_optim=False,
+            no_load_rng=False,
+            finetune=False,
+            ckpt_step=None,
+            exit_on_missing_checkpoint=False,
+            adapter_no_load_optim=False,
+        )
+        resumed = resolve_args_checkpoint_load(args, role="actor")
+        assert resumed is False
+        assert args.load == expected_load
+
+
+class TestWorkerClassResolution:
+    @pytest.mark.parametrize(
+        "role,multi_lora,mode,expected",
+        [
+            (ACTOR_ROLE, True, "lora", "miles.backends.megatron_utils.lora.actor.MultiLoRATrainRayActor"),
+            (ACTOR_ROLE, False, "full_ft", "miles.backends.megatron_utils.tinker_actor.TinkerFullFTTrainRayActor"),
+            (ACTOR_ROLE, False, "lora", "miles.backends.megatron_utils.actor.MegatronTrainRayActor"),
+            (CRITIC_ROLE, False, "full_ft", "miles.backends.megatron_utils.actor.MegatronTrainRayActor"),
+        ],
+    )
+    def test_resolve_trainer_worker_class(self, role: str, multi_lora: bool, mode: str, expected: str) -> None:
+        cfg = SimpleNamespace(
+            train_backend="megatron",
+            trainer_role=role,
+            multi_lora=multi_lora,
+            tinker_training_mode=mode,
+        )
+        assert _resolve_trainer_worker_class(cfg) == expected
+
+
+class TestHybridDeviceOptimizerReset:
+    def test_reset_optimizer_state_clears_hybrid_sub_optimizers_and_decoupled_grad(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        megatron_opt_pkg = pytest.importorskip("megatron.core.optimizer")
+        optimizer_module = pytest.importorskip("megatron.core.optimizer.optimizer")
+        optimizer_utils = pytest.importorskip("miles.backends.megatron_utils.optimizer_utils")
+
+        p_cpu = torch.nn.Parameter(torch.ones(2))
+        p_cpu.grad = torch.ones(2)
+        p_cpu.decoupled_grad = torch.ones(2)
+        p_gpu = torch.nn.Parameter(torch.ones(2))
+        p_gpu.grad = torch.ones(2)
+
+        class _SubOpt:
+            def __init__(self, param):
+                self.param_groups = [{"step": 5, "params": [param]}]
+                self.state = {param: {"exp_avg": torch.ones(2)}}
+
+            def zero_grad(self, set_to_none: bool = True):
+                for g in self.param_groups:
+                    for p in g["params"]:
+                        p.grad = None
+                        p.decoupled_grad = None
+
+        child_cpu = _SubOpt(p_cpu)
+        child_gpu = _SubOpt(p_gpu)
+        hybrid_inner = SimpleNamespace(
+            param_groups=[{"step": 5, "params": [p_cpu, p_gpu]}],
+            state={p_cpu: {"exp_avg": torch.ones(2)}},
+            sub_optimizers=[child_cpu, child_gpu],
+        )
+
+        class _Member:
+            is_stub_optimizer = False
+            optimizer = hybrid_inner
+            init_state_fn = None
+            config = None
+
+            def zero_grad(self, set_to_none: bool = True):
+                for c in hybrid_inner.sub_optimizers:
+                    c.zero_grad(set_to_none=set_to_none)
+
+        chained = optimizer_module.ChainedOptimizer.__new__(optimizer_module.ChainedOptimizer)
+        chained.chained_optimizers = [_Member()]
+        chained.config = SimpleNamespace(offload_optimizer_states=False, fp16=False)
+
+        monkeypatch.setattr(megatron_opt_pkg, "USING_PYTORCH_OPTIMIZER", False)
+        optimizer_utils.reset_optimizer_state(
+            chained, stream_optimizer_state_to_disk=False, chunked_optimizer_state_offload=False
+        )
+        assert not hybrid_inner.state
+        assert not child_cpu.state and not child_gpu.state
+        assert p_cpu.grad is None and p_cpu.decoupled_grad is None
+
+
+class TestFullFTOptimStep:
+    def _make_sub_opt(self, *, decoupled: bool = False):
+        param = torch.nn.Parameter(torch.ones(2))
+        return SimpleNamespace(
+            is_stub_optimizer=False,
+            param_groups=[
+                {"lr": 0.0, "lr_mult": 2.0, "wd_mult": 0.5, "betas": (0.9, 0.99), "eps": 1e-8, "weight_decay": 0.0},
+            ],
+            config=SimpleNamespace(
+                use_precision_aware_optimizer=decoupled,
+                use_precision_aware_optimizer_no_fp8_or_ds_fp8=decoupled,
+            ),
+            get_parameters=lambda: [param],
+        )
+
+    def test_full_ft_optim_step_applies_adam_params_decoupled_clip_and_bumps_version(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        tinker_model = pytest.importorskip("miles.backends.megatron_utils.tinker_model")
+        sub_opt = self._make_sub_opt(decoupled=True)
+        events: list = []
+
+        monkeypatch.setattr(tinker_model, "non_stub_optimizers", lambda _opt: [sub_opt])
+        monkeypatch.setattr(tinker_model, "finalize_model_grads_with_empty_cache", lambda m: events.append("finalize"))
+        monkeypatch.setattr(tinker_model, "_zero_grads", lambda m, o, disable_optimizer=False: events.append("zero"))
+        monkeypatch.setattr(
+            tinker_model.ModelCompanionWeightVersionUtils,
+            "bump_weight_version",
+            staticmethod(lambda m: events.append("bump")),
+        )
+        monkeypatch.setattr(
+            tinker_model,
+            "clip_grad_by_total_norm_fp32",
+            lambda params, max_norm, total_norm, use_decoupled_grad: events.append(
+                ("clip", max_norm, total_norm, use_decoupled_grad)
+            ),
+        )
+
+        optimizer = SimpleNamespace(
+            prepare_grads=lambda: False,
+            get_grad_norm=lambda: torch.tensor(2.5),
+            step_with_ready_grads=lambda: (events.append("step") or True),
+        )
+        args = SimpleNamespace(backend=SimpleNamespace(overlap_param_gather=False))
+        adam = {"learning_rate": 1e-4, "beta1": 0.85, "beta2": 0.96, "eps": 1e-10, "weight_decay": 0.2, "grad_clip_norm": 1.0}
+
+        stepped, metrics = tinker_model.full_ft_optim_step(
+            args, [], optimizer, adam, has_accumulated_grads=True
+        )
+        assert stepped is True
+        assert metrics == {"grad_norm": pytest.approx(2.5)}
+        assert json.dumps(metrics)
+        g = sub_opt.param_groups[0]
+        assert g["lr"] == pytest.approx(2e-4)
+        assert g["weight_decay"] == pytest.approx(0.1)
+        assert g["betas"] == (0.85, 0.96)
+        assert g["eps"] == pytest.approx(1e-10)
+        assert events == ["finalize", ("clip", 1.0, 2.5, True), "step", "bump", "zero"]
+
+    @pytest.mark.parametrize("found_inf,grad_norm", [(True, 1.0), (False, math.nan), (False, math.inf)])
+    def test_full_ft_optim_step_skips_nonfinite_with_json_safe_metrics(
+        self, monkeypatch: pytest.MonkeyPatch, found_inf: bool, grad_norm: float
+    ) -> None:
+        tinker_model = pytest.importorskip("miles.backends.megatron_utils.tinker_model")
+        sub_opt = self._make_sub_opt(decoupled=False)
+        events: list = []
+
+        monkeypatch.setattr(tinker_model, "non_stub_optimizers", lambda _opt: [sub_opt])
+        monkeypatch.setattr(tinker_model, "finalize_model_grads_with_empty_cache", lambda m: events.append("finalize"))
+        monkeypatch.setattr(tinker_model, "_zero_grads", lambda m, o, disable_optimizer=False: events.append("zero"))
+        optimizer = SimpleNamespace(
+            prepare_grads=lambda: found_inf,
+            get_grad_norm=lambda: grad_norm,
+            step_with_ready_grads=lambda: (_ for _ in ()).throw(AssertionError("must not step")),
+        )
+        args = SimpleNamespace(backend=SimpleNamespace(overlap_param_gather=False))
+        adam = {"learning_rate": 1e-4, "beta1": 0.9, "beta2": 0.95, "eps": 1e-12, "weight_decay": 0.0, "grad_clip_norm": 0.0}
+
+        stepped, metrics = tinker_model.full_ft_optim_step(
+            args, [], optimizer, adam, has_accumulated_grads=False
+        )
+        assert stepped is False
+        assert metrics == {"skipped_nonfinite": 1.0}
+        assert json.dumps(metrics)
+        assert events == ["zero"]
+
+
+class TestValidateTinkerStateDir:
+    def test_validation_matrix(self, tmp_path: Path) -> None:
+        tinker_actor = pytest.importorskip("miles.backends.megatron_utils.tinker_actor")
+        validate = tinker_actor._validate_tinker_state_dir
+
+        # Missing manifest
+        err, manifest = validate(str(tmp_path), {"base_model": "m"})
+        assert "missing manifest.json" in err and manifest is None
+
+        # Invalid JSON
+        (tmp_path / "manifest.json").write_text("{bad")
+        err, _ = validate(str(tmp_path), {})
+        assert "unreadable manifest.json" in err
+
+        # Unsupported format
+        (tmp_path / "manifest.json").write_text(json.dumps({"format": "wrong", "version": 1}))
+        err, _ = validate(str(tmp_path), {})
+        assert "unsupported format" in err
+
+        # Unsupported version
+        (tmp_path / "manifest.json").write_text(json.dumps({"format": "miles_full_ft_torch_dist", "version": 99}))
+        err, _ = validate(str(tmp_path), {})
+        assert "unsupported manifest version" in err
+
+        # Missing torch_dist dir
+        (tmp_path / "manifest.json").write_text(
+            json.dumps({"format": "miles_full_ft_torch_dist", "version": 1, "metadata": {"base_model": "m"}})
+        )
+        err, _ = validate(str(tmp_path), {"base_model": "m"})
+        assert "missing torch_dist" in err
+
+        # Metadata mismatch
+        (tmp_path / "torch_dist").mkdir()
+        err, _ = validate(str(tmp_path), {"base_model": "other"})
+        assert "metadata mismatch" in err
+
+        # Valid
+        err, manifest = validate(str(tmp_path), {"base_model": "m", "optional_none": None})
+        assert err is None and manifest["format"] == "miles_full_ft_torch_dist"
+
+
+def test_trainer_config_preserves_tinker_training_mode() -> None:
+    from miles.utils.args.runtime import TrainerConfig
+
+    assert "tinker_training_mode" in TrainerConfig.model_fields
+
+
+def test_ensure_hdo_state_initialized_on_cpu() -> None:
+    from types import SimpleNamespace
+    import torch
+    from megatron.core.optimizer.cpu_offloading.hybrid_optimizer import HybridDeviceOptimizer
+    from miles.backends.megatron_utils.optimizer_utils import ensure_hdo_state_initialized_on_cpu
+
+    class _FakeHDO(HybridDeviceOptimizer):
+        def __init__(self, param):
+            self.state = {}
+            self.param_groups = [{"params": [param]}]
+
+    p_model = torch.nn.Parameter(torch.zeros(8, dtype=torch.bfloat16))
+    p_shard = torch.nn.Parameter(torch.zeros(8, dtype=torch.bfloat16))
+    inner = _FakeHDO(p_shard)
+    sub_opt = SimpleNamespace(
+        optimizer=inner,
+        is_stub_optimizer=False,
+        config=SimpleNamespace(
+            exp_avg_dtype=torch.float32,
+            exp_avg_sq_dtype=torch.float32,
+            use_precision_aware_optimizer_no_fp8_or_ds_fp8=True,
+            store_param_remainders=True,
+            bf16=True,
+            main_params_dtype=torch.float32,
+        ),
+        gbuf_ranges=[{torch.bfloat16: [{"param_map": {p_model: {"gbuf_world": range(8)}}}]}],
+        model_param_group_index_map={p_model: (0, 0)},
+    )
+    chained = SimpleNamespace(chained_optimizers=[sub_opt])
+
+    ensure_hdo_state_initialized_on_cpu(chained)
+
+    assert p_shard in inner.state
+    assert inner.state[p_shard]["exp_avg"].device.type == "cpu"
+    assert inner.state[p_shard]["exp_avg"].shape == (8,)
+    assert inner.state[p_shard]["exp_avg_sq"].device.type == "cpu"
+    assert inner.state[p_shard]["master_param"].dtype == torch.int16
+    assert inner.state[p_shard]["master_param"].device.type == "cpu"

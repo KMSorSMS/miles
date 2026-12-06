@@ -13,11 +13,13 @@ from miles.tinker.core.service import TinkerService
 from miles.tinker.core.types import NotFoundError, OwnershipError, UserInputError
 from miles.tinker.server.encoding import (
     decode_command,
+    decode_create_via_load_weights,
     decode_sample_request,
     render_result,
     validate_create_model,
     validate_create_sampling_session,
     validate_sdk_version,
+    validate_unload_model,
 )
 from miles.tinker.server.proto_codec import (
     PROTO_CONTENT_TYPE,
@@ -31,7 +33,6 @@ RETRIEVE_LONG_POLL_S = 30.0
 COMMAND_ROUTES = {
     "/api/v1/optim_step": "optim_step",
     "/api/v1/save_weights": "save_state",
-    "/api/v1/load_weights": "load_state",
     "/api/v1/save_weights_for_sampler": "save_weights_for_sampler",
     "/api/v1/save_weights_external": "save_weights_external",
 }
@@ -80,7 +81,7 @@ def build_app(service: TinkerService) -> FastAPI:
         except json.JSONDecodeError:
             raise UserInputError("client/config needs a JSON body carrying sdk_version") from None
         validate_sdk_version(payload)
-        return {}
+        return service.client_config()
 
     @app.post("/api/v1/client/dynamic_config")
     @app.get("/api/v1/client/dynamic_config")
@@ -117,7 +118,13 @@ def build_app(service: TinkerService) -> FastAPI:
     @app.post("/api/v1/get_server_capabilities")
     @app.get("/api/v1/get_server_capabilities")
     async def get_server_capabilities():
-        return {"supported_models": [{"model_name": service.config.base_model, "trainable": True, "sampleable": True}]}
+        model = {
+            "model_name": service.config.base_model,
+            "trainable": True,
+            "sampleable": True,
+            **service.capabilities_extra(),
+        }
+        return {"supported_models": [model]}
 
     @app.post("/api/v1/create_model")
     async def create_model(request: Request):
@@ -125,6 +132,13 @@ def build_app(service: TinkerService) -> FastAPI:
         validate_create_model(payload)
         request_id, model_id = service.create_model(_tenant(request), payload)
         return {"request_id": request_id, "model_id": model_id}
+
+    @app.post("/api/v1/unload_model")
+    async def unload_model(request: Request):
+        payload = await request.json()
+        validate_unload_model(payload)
+        request_id = service.unload_model(_tenant(request), payload["model_id"])
+        return {"request_id": request_id, "model_id": payload["model_id"]}
 
     @app.post("/api/v1/get_info")
     async def get_info(request: Request):
@@ -134,7 +148,7 @@ def build_app(service: TinkerService) -> FastAPI:
             "type": "get_info",
             "model_id": record.model_id,
             "model_name": record.base_model,
-            "is_lora": True,
+            "is_lora": record.is_lora,
             "lora_rank": record.lora_rank,
             "model_data": {"model_name": record.base_model},
         }
@@ -148,6 +162,17 @@ def build_app(service: TinkerService) -> FastAPI:
             op, payload = decode_command("forward_backward", await request.json())
         request_id = service.submit(_tenant(request), op, payload)
         return {"request_id": request_id, "model_id": payload["model_id"]}
+
+    @app.post("/api/v1/load_weights")
+    async def load_weights(request: Request):
+        payload = await request.json()
+        if payload.get("model_id") is None and payload.get("session_id") is not None:
+            decoded = decode_create_via_load_weights(payload)
+            request_id, model_id = service.create_model_from_state(_tenant(request), decoded)
+            return {"request_id": request_id, "model_id": model_id}
+        op, decoded = decode_command("load_state", payload)
+        request_id = service.submit(_tenant(request), op, decoded)
+        return {"request_id": request_id, "model_id": decoded["model_id"]}
 
     for route, route_op in COMMAND_ROUTES.items():
 

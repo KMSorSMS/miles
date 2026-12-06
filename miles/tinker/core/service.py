@@ -1,6 +1,8 @@
 """Sessions, models, futures, and ordered trainer dispatch.
 
-The trainer lock serializes trainer calls across dispatch, model creation, and lease expiry."""
+The trainer lock serializes trainer calls across dispatch, model creation, unload, and lease expiry.
+Lock order is always: _trainer_lock -> gateway_backend.sampler_gate.exclusive() -> runtime.<op>().
+"""
 
 import asyncio
 import logging
@@ -11,16 +13,16 @@ import uuid
 from datetime import UTC, datetime
 from typing import NamedTuple
 
+from miles.tinker.core.backend import GatewayBackend, PublishedSampler, SavedCheckpoint, SavedExternal
 from miles.tinker.core.checkpoint_expiry import CheckpointExpiry
 from miles.tinker.core.future import RequestFuture, RequestFutureStore
 from miles.tinker.core.input_validation import (
     MIN_TTL_S,
     validate_batch_payload,
-    validate_checkpoint_segment,
-    validate_model_config,
     validate_sample_payload,
     validate_seq_id,
 )
+from miles.tinker.core.lora_backend import MultiLoRAGatewayBackend
 from miles.tinker.core.model_queue import ModelRequestQueue
 from miles.tinker.core.scheduler import BarrierUnit, BatchUnit, RequestScheduler
 from miles.tinker.core.types import (
@@ -34,15 +36,7 @@ from miles.tinker.core.types import (
     SessionRecord,
     UserInputError,
 )
-from miles.tinker.core.utils import (
-    build_parametrization_fields,
-    parse_tinker_path,
-    read_checkpoint_metadata,
-    resolve_checkpoint_dir,
-    resolve_sampler_checkpoint,
-    resolve_sampler_export,
-    tenant_digest,
-)
+from miles.tinker.core.utils import parse_tinker_path, resolve_checkpoint_dir
 
 logger = logging.getLogger(__name__)
 
@@ -73,7 +67,13 @@ _EXPIRY_SWEEP_S = 60
 
 class TinkerService:
     def __init__(self, backend, config: GatewayConfig) -> None:
-        self.backend = backend
+        if isinstance(backend, GatewayBackend):
+            self._gateway_backend: GatewayBackend = backend
+            self.backend = backend.runtime
+        else:
+            # Backward-compatible auto-wrap for legacy MilesBackend / FakeBackend callers.
+            self._gateway_backend = MultiLoRAGatewayBackend(backend, config)
+            self.backend = backend
         self.config = config
         self.futures = RequestFutureStore()
         self.scheduler = RequestScheduler(config.batch_token_budget)
@@ -103,6 +103,16 @@ class TinkerService:
         # the token handed out per checkpoint commit, so repeated requests reuse it; a replaced one lives to its expiry
         self._download_tokens: dict[tuple[str, str, str], str] = {}
 
+    @property
+    def gateway_backend(self) -> GatewayBackend:
+        return self._gateway_backend
+
+    def client_config(self) -> dict:
+        return self._gateway_backend.client_config()
+
+    def capabilities_extra(self) -> dict:
+        return self._gateway_backend.capabilities_extra()
+
     async def run(self) -> None:
         await self._expire_checkpoints()
         sweep_task = asyncio.create_task(self._run_lease_sweeper())
@@ -131,7 +141,7 @@ class TinkerService:
                             await self._run_batch(unit)
                         else:
                             await self._run_barrier(unit)
-                        if await self.backend.trainer_dead():
+                        if await self._gateway_backend.trainer_dead():
                             raise RuntimeError("the trainer workers died; exiting so clients get refused connections")
                         continue
                 await self._wake.wait()
@@ -180,10 +190,7 @@ class TinkerService:
         base_model = payload["base_model"]
         if base_model != self.config.base_model:
             raise UserInputError(f"this gateway serves {self.config.base_model!r}, not {base_model!r}")
-        lora_config = payload.get("lora_config") or {}
-        validate_model_config(lora_config, self.config)
-        rank = lora_config.get("rank", 32)
-        alpha = self.config.lora_alpha if self.config.lora_alpha is not None else float(2 * rank)
+        spec = self._gateway_backend.validate_create_model(payload)
         if not self.free_slots:
             raise UserInputError(f"no free adapter slots (capacity {self.config.n_slots})")
         slot = min(self.free_slots)
@@ -197,9 +204,11 @@ class TinkerService:
             tenant=tenant,
             slot=slot,
             base_model=base_model,
-            lora_rank=rank,
-            lora_alpha=alpha,
+            lora_rank=spec.lora_rank,
+            lora_alpha=spec.lora_alpha,
             create_request_id=future.request_id,
+            is_lora=spec.is_lora,
+            user_metadata=payload.get("user_metadata"),
         )
         self.models[model_id] = record
         self.scheduler.add_model_queue(ModelRequestQueue(model_id, tenant, slot))
@@ -214,12 +223,90 @@ class TinkerService:
         async with self._trainer_lock:
             if self.models.get(record.model_id) is not record:
                 return
-            failure = await self.backend.load_slot(record.slot, record.lora_rank, record.lora_alpha)
+            failure = await self._gateway_backend.init_model(record)
             record.slot_initialized = True
             if failure is not None:
-                await self._close_model(record.model_id, failure["error"], "server")
+                await self._close_model(record.model_id, failure["error"], failure.get("error_category", "server"))
                 return
             self.futures.resolve(record.create_request_id, {"op": "create_model", "model_id": record.model_id})
+
+    def create_model_from_state(self, tenant: str, payload: dict) -> tuple[str, str]:
+        """Single-step create-via-load-weights used when client_config advertises create_model_via_load_weights."""
+        if not self._gateway_backend.supports_create_via_load_weights:
+            raise UserInputError("this gateway does not create models via load_weights")
+        session = self._session_for(tenant, payload["session_id"])
+        model_seq_id = validate_seq_id(payload["model_seq_id"], "model_seq_id", minimum=0)
+        if (previous := session.models_by_seq.get(model_seq_id)) is not None:
+            request_id, model_id = previous
+            request_id = self.futures.request_id_for_retry(request_id, model_id, tenant)
+            session.models_by_seq[model_seq_id] = (request_id, model_id)
+            return request_id, model_id
+        base_model = payload.get("base_model")
+        if base_model is not None and base_model != self.config.base_model:
+            raise UserInputError(f"this gateway serves {self.config.base_model!r}, not {base_model!r}")
+        if not self.free_slots:
+            raise UserInputError(f"no free adapter slots (capacity {self.config.n_slots})")
+        slot = min(self.free_slots)
+        self.free_slots.remove(slot)
+
+        # Tinker SDK 0.36.0 derives model_id = f"{session_id}:train:{model_seq_id}" locally for create-via-load.
+        model_id = f"{payload['session_id']}:train:{model_seq_id}"
+        future = self.futures.create(model_id, tenant)
+        record = ModelRecord(
+            model_id=model_id,
+            session_id=payload["session_id"],
+            tenant=tenant,
+            slot=slot,
+            base_model=self.config.base_model,
+            lora_rank=None,
+            lora_alpha=None,
+            create_request_id=future.request_id,
+            is_lora=False,
+            user_metadata=payload.get("user_metadata"),
+        )
+        self.models[model_id] = record
+        self.scheduler.add_model_queue(ModelRequestQueue(model_id, tenant, slot))
+        task = asyncio.create_task(self._run_create_model_from_state(record, payload))
+        self._create_tasks.add(task)
+        task.add_done_callback(self._create_tasks.discard)
+        task.add_done_callback(self._observe_background_task)
+        session.models_by_seq[model_seq_id] = (future.request_id, model_id)
+        return future.request_id, model_id
+
+    async def _run_create_model_from_state(self, record: ModelRecord, load_payload: dict) -> None:
+        async with self._trainer_lock:
+            if self.models.get(record.model_id) is not record:
+                return
+            try:
+                failure = await self._gateway_backend.init_model_from_state(record, load_payload)
+            except (UserInputError, OwnershipError) as error:
+                await self._close_model(record.model_id, str(error), "user")
+                return
+            if failure is not None:
+                category = failure.get("error_category", "server")
+                record.slot_initialized = category != "user"
+                await self._close_model(record.model_id, failure["error"], category)
+                return
+            record.slot_initialized = True
+            self.futures.resolve(
+                record.create_request_id,
+                {"op": "load_state", "path": load_payload["path"], "model_id": record.model_id},
+            )
+
+    def unload_model(self, tenant: str, model_id: str) -> str:
+        """Explicitly unload an active model and free its slot behind an async future."""
+        self.get_model(tenant, model_id)
+        future = self.futures.create(model_id, tenant)
+        task = asyncio.create_task(self._run_unload_model(model_id, future.request_id))
+        self._create_tasks.add(task)
+        task.add_done_callback(self._create_tasks.discard)
+        task.add_done_callback(self._observe_background_task)
+        return future.request_id
+
+    async def _run_unload_model(self, model_id: str, request_id: str) -> None:
+        async with self._trainer_lock:
+            await self._close_model(model_id, "unloaded by client", "user")
+            self.futures.resolve(request_id, {"op": "unload_model", "model_id": model_id})
 
     def get_model(self, tenant: str, model_id: str) -> ModelRecord:
         record = self.models.get(model_id)
@@ -244,10 +331,10 @@ class TinkerService:
         for request_id in [record.create_request_id, *record.request_id_by_seq.values()]:
             if self.futures.get(request_id, record.tenant) is not None:
                 self.futures.fail(request_id, error, category)
-        if await self.backend.trainer_dead():
+        if await self._gateway_backend.trainer_dead():
             return
         if record.slot_initialized:
-            failure = await self.backend.unload_slot(record.slot)
+            failure = await self._gateway_backend.release_model(record)
             if failure is not None:
                 logger.error("slot %s remains unavailable after unload failed: %s", record.slot, failure["error"])
                 return
@@ -302,7 +389,9 @@ class TinkerService:
         slot_datums = [(ref.model_queue.slot, ref.datum) for ref in refs]
         self._batch_counter += 1
         forward = (
-            self.backend.forward_backward if batch.op == CommandOp.FORWARD_BACKWARD else self.backend.forward_only
+            self._gateway_backend.forward_backward
+            if batch.op == CommandOp.FORWARD_BACKWARD
+            else self._gateway_backend.forward_only
         )
         try:
             outputs = await forward(self._batch_counter, slot_datums, batch.loss_fn, batch.loss_fn_config)
@@ -355,13 +444,15 @@ class TinkerService:
         adam_params_by_slot = {
             model_queue.slot: pending.command.payload["adam_params"] for model_queue, pending in entries
         }
-        slot_outcomes = await self.backend.optim_step(adam_params_by_slot)
+        slot_outcomes = await self._gateway_backend.optim_step(adam_params_by_slot)
         outcomes = []
         for model_queue, _ in entries:
             outcome = slot_outcomes[model_queue.slot]
             if "error" in outcome:
                 outcomes.append(outcome)
             else:
+                if (record := self.models.get(model_queue.model_id)) is not None:
+                    record.optim_step += 1
                 outcomes.append({"op": "optim_step", "metrics": {key: float(value) for key, value in outcome.items()}})
         return outcomes
 
@@ -383,32 +474,13 @@ class TinkerService:
     async def _save_state(self, record: ModelRecord, payload: dict) -> dict:
         """Save parameters and optimizer state; call after optim_step to persist accumulated training work."""
         name = payload["name"] or f"checkpoint-{payload['seq_id']:06d}"
-        validate_checkpoint_segment(name)
-        checkpoint_dir = resolve_checkpoint_dir(self.config.checkpoint_root, record.model_id, "weights", name)
-        if not payload["overwrite"] and os.path.lexists(checkpoint_dir):
-            raise UserInputError(f"checkpoint {name!r} already exists; pass overwrite=True to replace it")
-        root = os.path.dirname(checkpoint_dir)
-        written = await self.backend.save_slot(
-            slot=record.slot,
-            root=root,
-            name=name,
-            tenant_digest=tenant_digest(record.tenant),
-            parametrization_fields=build_parametrization_fields(record, self.config),
-        )
-        tinker_path = f"tinker://{record.model_id}/weights/{name}"
-        # an overwrite's old expiry names the old commit, so it never deletes this one, whether or not the commit lands
-        try:
-            # the commit's recovery walk and fsyncs hit shared storage; keep the event loop serving
-            await asyncio.to_thread(self.backend.commit_adapter, root, name, written, overwrite=payload["overwrite"])
-        except ValueError as error:
-            # the commit refuses to replace a link it did not write (e.g. an operator's link to a shared adapter)
-            raise UserInputError(f"cannot commit checkpoint {name!r}: {error}") from None
-        except OSError as error:
-            # a storage failure loses only this save
-            return {"error": f"cannot commit checkpoint {name!r}: {error}", "error_category": "server"}
-        self._delete_retired_outside_the_lock(root)
-        await self._set_expiry_after_commit(tinker_path, written.commit_id, payload["ttl_seconds"])
-        return {"op": "save_state", "path": tinker_path}
+        saved = await self._gateway_backend.save_state(record, name, payload["overwrite"], payload["ttl_seconds"])
+        if not isinstance(saved, SavedCheckpoint):
+            return saved
+        self._delete_retired_outside_the_lock(saved.root)
+        if saved.commit_id is not None:
+            await self._set_expiry_after_commit(saved.path, saved.commit_id, payload["ttl_seconds"])
+        return {"op": "save_state", "path": saved.path}
 
     async def _set_expiry_after_commit(self, tinker_path: str, commit_id: str, ttl_seconds: int | None) -> None:
         try:
@@ -428,129 +500,56 @@ class TinkerService:
     async def _delete_retired(self, root: str) -> None:
         async with self._cleanup_lock:
             try:
-                await asyncio.to_thread(self.backend.delete_retired_adapters, root)
+                await asyncio.to_thread(self._gateway_backend.delete_retired, root)
             except OSError:
                 # best effort after a committed save: the .deleting dirs go on the next pass or at startup
                 logger.exception(f"could not delete retired adapter dirs under {root}")
 
     async def _load_state(self, record: ModelRecord, payload: dict) -> dict:
-        source_id, kind, name = parse_tinker_path(payload["path"])
-        if kind != "weights":
-            raise UserInputError(f"cannot load {kind} into a training model; use a save_state checkpoint")
-        checkpoint_dir = resolve_checkpoint_dir(self.config.checkpoint_root, source_id, kind, name)
-        source_tenant = payload.get("weights_access_token")
-        if source_tenant is None:
-            source_tenant = record.tenant
-        committed = self.backend.resolve_adapter(os.path.dirname(checkpoint_dir), name, source_tenant, source_id)
-        if committed is None:
-            # saved before commits: torch_dist with META.json, which the trainer's legacy loader reads
-            source, ckpt_path = (
-                read_checkpoint_metadata(checkpoint_dir, source_tenant, payload["path"]),
-                checkpoint_dir,
-            )
-        else:
-            source, ckpt_path = committed["parametrization"], committed["path"]
-        # the trainer checks the rest of the parametrization against the model
-        for key, expected in (("base_model", record.base_model), ("lora_rank", record.lora_rank)):
-            if source[key] != expected:
-                raise UserInputError(
-                    f"checkpoint {payload['path']!r} has {key}={source[key]!r}; this model has {expected!r}"
-                )
-        fields = build_parametrization_fields(record, self.config) | {"lora_alpha": source["lora_alpha"]}
-        failure = await self.backend.load_slot(
-            record.slot,
-            record.lora_rank,
-            source["lora_alpha"],
-            source={
-                "path": os.path.realpath(ckpt_path),
-                "load_optimizer": payload["optimizer"],
-                "parametrization_fields": fields,
-            },
-        )
-        if failure is not None:
-            return failure
-        # the tenant record owns alpha; the SDK cannot set it, so a loaded adapter keeps its own
-        record.lora_alpha = source["lora_alpha"]
-        return {"op": "load_state"}
+        return await self._gateway_backend.load_state(record, payload)
+
+    async def _cancel_inflight_samples_for_drain(self) -> None:
+        logger.warning("sampler drain timed out; cancelling %d in-flight sample tasks", len(self._sample_tasks))
+        for request_id, (task, _session_id) in list(self._sample_tasks.items()):
+            self.futures.fail(request_id, "cancelled: sampler drain timed out before weight sync", "server")
+            task.cancel()
+        await self._gateway_backend.abort_inflight_samples()
 
     async def _save_weights_for_sampler(self, record: ModelRecord, payload: dict) -> dict:
-        version = payload.get("sampler_path")
-        if version is None:
-            version = str(record.next_sampler_version)
-            record.next_sampler_version += 1
-        else:
-            validate_checkpoint_segment(version)
-        path = resolve_checkpoint_dir(self.config.checkpoint_root, record.model_id, "sampler_weights", version)
-        if os.path.lexists(path):
-            raise UserInputError(f"sampler weights {version!r} already exist; save under a new name")
-        root = os.path.dirname(path)
-        # the tenant's key stays on the gateway; the trainer ranks see only its digest
-        written = await self.backend.export_slot(
-            slot=record.slot,
-            root=root,
-            name=version,
-            tenant_digest=tenant_digest(record.tenant),
-            parametrization_fields=build_parametrization_fields(record, self.config),
+        published = await self._gateway_backend.publish_sampler_weights(
+            record,
+            payload.get("sampler_path"),
+            payload["ttl_seconds"],
+            on_drain_timeout=self._cancel_inflight_samples_for_drain,
         )
-        # the commit's recovery walk and fsyncs hit shared storage; keep the event loop serving
-        try:
-            await asyncio.to_thread(self.backend.commit_adapter, root, version, written, overwrite=False)
-        except ValueError as error:
-            # the commit refuses to replace a link it did not write (e.g. an operator's link to a shared adapter)
-            raise UserInputError(f"cannot commit sampler weights {version!r}: {error}") from None
-        except OSError as error:
-            # a storage failure loses only this export; the trainer and other tenants are unaffected
-            return {"error": f"cannot commit sampler weights {version!r}: {error}", "error_category": "server"}
-        result = {
-            "op": "save_weights_for_sampler",
-            "path": f"tinker://{record.model_id}/sampler_weights/{version}",
-        }
-        await self._set_expiry_after_commit(result["path"], written.commit_id, payload["ttl_seconds"])
+        if not isinstance(published, PublishedSampler):
+            return published
+        result = {"op": "save_weights_for_sampler", "path": published.path}
+        if published.commit_id is not None:
+            await self._set_expiry_after_commit(published.path, published.commit_id, payload["ttl_seconds"])
         if payload.get("sampler_path") is None:
             # unnamed saves return a sampling session bound to the new version
             result["sampling_session_id"] = self._new_sampling_session(
-                record.tenant, record.session_id, result["path"]
+                record.tenant,
+                record.session_id,
+                published.path,
+                weight_version=published.weight_version,
+                validated=True,
             )
         return result
 
     async def _save_weights_external(self, record: ModelRecord, payload: dict) -> dict:
-        """The official Tinker export of the adapter, for download (get_external_weights_urls)."""
-        if not self.config.exports_tinker_names:
-            raise UserInputError(
-                "this model family has no checked official Tinker names; save_weights_external is unsupported"
-            )
-        name = payload["name"]
-        validate_checkpoint_segment(name)
-        path = resolve_checkpoint_dir(self.config.checkpoint_root, record.model_id, "external_weights", name)
-        if os.path.lexists(path):
-            raise UserInputError(f"external weights {name!r} already exist; save under a new name")
-        root = os.path.dirname(path)
-        written = await self.backend.export_external(
-            slot=record.slot,
-            root=root,
-            name=name,
-            tenant_digest=tenant_digest(record.tenant),
-            parametrization_fields=build_parametrization_fields(record, self.config),
-            age_encryption_recipients=payload["age_encryption_recipients"],
+        saved = await self._gateway_backend.save_weights_external(
+            record,
+            payload["name"],
+            payload["ttl_seconds"],
+            payload["age_encryption_recipients"],
         )
-        try:
-            await asyncio.to_thread(self.backend.commit_adapter, root, name, written, overwrite=False)
-        except OSError as error:
-            # e.g. a full disk: the trainer is healthy, so only this save fails
-            return {"error": f"could not commit external weights {name!r}: {error}", "error_category": "server"}
-        tinker_path = f"tinker://{record.model_id}/external_weights/{name}"
-        await self._set_expiry_after_commit(tinker_path, written.commit_id, payload["ttl_seconds"])
-        try:
-            size = await asyncio.to_thread(self._checkpoint_size, root, name, record.tenant)
-        except OSError:
-            # the export is committed; the SDK takes an unknown size
-            logger.exception(f"could not size {tinker_path}")
-            size = None
-        return {"op": "save_weights_external", "path": tinker_path, "size_bytes": size}
-
-    def _checkpoint_size(self, root: str, name: str, tenant: str) -> int:
-        files = self.backend.resolve_checkpoint_files(root, name, tenant)
-        return sum(os.path.getsize(os.path.join(files["path"], f)) for f in files["files"])
+        if not isinstance(saved, SavedExternal):
+            return saved
+        if saved.commit_id is not None:
+            await self._set_expiry_after_commit(saved.path, saved.commit_id, payload["ttl_seconds"])
+        return {"op": "save_weights_external", "path": saved.path, "size_bytes": saved.size_bytes}
 
     def _owned_checkpoint(self, tenant: str, model_id: str, checkpoint_id: str) -> tuple[str, str, str, dict]:
         """(tinker path, its adapter root, name, its files) of a committed checkpoint ``tenant`` owns."""
@@ -558,7 +557,7 @@ class TinkerService:
         _, kind, name = parse_tinker_path(tinker_path)
         root = os.path.dirname(resolve_checkpoint_dir(self.config.checkpoint_root, model_id, kind, name))
         try:
-            files = self.backend.resolve_checkpoint_files(root, name, tenant)
+            files = self._gateway_backend.resolve_checkpoint_files(root, name, tenant)
         except ValueError as error:
             # a name linked to a dir this gateway did not write (resolve_adapter_dir refuses it)
             raise UserInputError(str(error)) from None
@@ -583,8 +582,6 @@ class TinkerService:
                 raise NotFoundError(f"checkpoint {tinker_path} has expired")
             expires_at = min(expires_at, checkpoint_expires_at)
         key = (tenant, tinker_path, files["commit_id"])
-        # a token keeps the expiry it was issued with; reuse it while it has half the life a new one would get, so a
-        # token capped by its checkpoint's expiry is reused too
         live = self._downloads.get(self._download_tokens.get(key))
         if live is not None and live.expires_at - now >= (expires_at - now) / 2:
             token, expires_at = self._download_tokens[key], live.expires_at
@@ -629,7 +626,7 @@ class TinkerService:
 
     async def _delete_checkpoint(self, tinker_path: str, root: str, name: str, tenant: str | None) -> None:
         """Requires the trainer and expiry locks; ``tenant`` None skips the ownership check (expiry)."""
-        await asyncio.to_thread(self.backend.delete_adapter, root, name, tenant)
+        await asyncio.to_thread(self._gateway_backend.delete_checkpoint, root, name, tenant)
         await asyncio.to_thread(self.expiry.drop, tinker_path)
         self._delete_retired_outside_the_lock(root)
         logger.info(f"deleted checkpoint {tinker_path}")
@@ -644,7 +641,6 @@ class TinkerService:
         for token, download in list(self._downloads.items()):
             if download.expires_at <= now:
                 del self._downloads[token]
-                # the key may already name a newer token
                 if self._download_tokens.get(download[:3]) == token:
                     del self._download_tokens[download[:3]]
 
@@ -657,47 +653,17 @@ class TinkerService:
                 model_id, kind, name = parse_tinker_path(tinker_path)
                 try:
                     root = os.path.dirname(resolve_checkpoint_dir(self.config.checkpoint_root, model_id, kind, name))
-                    files = await asyncio.to_thread(self.backend.resolve_checkpoint_files, root, name, None)
+                    files = await asyncio.to_thread(self._gateway_backend.resolve_checkpoint_files, root, name, None)
                     if files is None or files["commit_id"] != entry.commit_id:
-                        # deleted by hand, or the expiry of a commit an overwrite replaced: nothing to remove
                         await asyncio.to_thread(self.expiry.drop, tinker_path)
                     else:
                         await self._delete_checkpoint(tinker_path, root, name, None)
                 except (OSError, ValueError, AssertionError):
-                    # one undeletable checkpoint must not stop the sweep; its entry stays for the next one
                     logger.exception(f"could not delete expired checkpoint {tinker_path}; retrying next sweep")
 
     def weights_info(self, tenant: str, tinker_path: str) -> dict:
         """What the SDK needs to rebuild a training client from a checkpoint."""
-        model_id, kind, name = parse_tinker_path(tinker_path)
-        if kind == "external_weights":
-            raise UserInputError(f"{tinker_path} is a download; create a training client from a weights checkpoint")
-        checkpoint_dir = resolve_checkpoint_dir(self.config.checkpoint_root, model_id, kind, name)
-        if kind == "sampler_weights":
-            committed = resolve_sampler_export(
-                checkpoint_dir, tenant, model_id, tinker_path, self.backend.resolve_adapter
-            )
-        else:
-            # a training checkpoint's link may point at a legacy dir an interrupted overwrite adopted
-            committed = self.backend.resolve_adapter(os.path.dirname(checkpoint_dir), name, tenant, model_id)
-        if committed is not None:
-            parametrization = committed["parametrization"]
-            # an adapter dir records targets, not group flags; any gateway or import may have written it
-            return {
-                "base_model": parametrization["base_model"],
-                "is_lora": True,
-                "lora_rank": parametrization["lora_rank"],
-                **self.backend.lora_groups(parametrization["target_modules"]),
-            }
-        meta = read_checkpoint_metadata(checkpoint_dir, tenant, tinker_path)
-        return {
-            "base_model": meta["base_model"],
-            "is_lora": True,
-            "lora_rank": meta["lora_rank"],
-            "train_attn": meta["train_attn"],
-            "train_mlp": meta["train_mlp"],
-            "train_unembed": meta["train_unembed"],
-        }
+        return self._gateway_backend.weights_info(tenant, tinker_path)
 
     def create_sampling_session(self, tenant: str, payload: dict) -> str:
         session = self._session_for(tenant, payload["session_id"])
@@ -711,12 +677,20 @@ class TinkerService:
         session.sampling_sessions_by_seq[seq_id] = sampling_session_id
         return sampling_session_id
 
-    def _new_sampling_session(self, tenant: str, session_id: str, model_path: str | None) -> str:
-        if model_path is not None:
-            resolve_sampler_checkpoint(self.config, tenant, model_path, self.backend.resolve_adapter)
+    def _new_sampling_session(
+        self,
+        tenant: str,
+        session_id: str,
+        model_path: str | None,
+        *,
+        weight_version: int | None = None,
+        validated: bool = False,
+    ) -> str:
+        if not validated:
+            weight_version = self._gateway_backend.validate_sampling_session_creation(tenant, model_path)
         sampling_session_id = f"sampling-{uuid.uuid4().hex}"
         self.sampling_sessions[sampling_session_id] = SamplingSessionRecord(
-            tenant=tenant, model_path=model_path, session_id=session_id
+            tenant=tenant, model_path=model_path, session_id=session_id, weight_version=weight_version
         )
         return sampling_session_id
 
@@ -765,14 +739,12 @@ class TinkerService:
                 )
             }
         }
-        lora_name, lora_path = (
-            resolve_sampler_checkpoint(self.config, tenant, model_path, self.backend.resolve_adapter)
-            if model_path
-            else (None, None)
-        )
+        target = self._gateway_backend.resolve_sample_target(tenant, model_path, sampling_session)
         future = self.futures.create(model_path or "base", tenant)
         sequence_ids = [f"seq-{uuid.uuid4().hex}" for _ in range(payload.get("num_samples", 1))]
-        task = asyncio.create_task(self._run_sample(future.request_id, sequence_ids, payload, lora_name, lora_path))
+        task = asyncio.create_task(
+            self._run_sample(future.request_id, sequence_ids, tenant, model_path, sampling_session, payload, target)
+        )
         session_id = sampling_session.session_id if sampling_session is not None else None
         self._sample_tasks[future.request_id] = (task, session_id)
         task.add_done_callback(lambda _t, rid=future.request_id: self._sample_tasks.pop(rid, None))
@@ -781,19 +753,32 @@ class TinkerService:
             sampling_session.samples_by_seq[seq_id] = (future.request_id, sequence_ids)
         return future.request_id, sequence_ids
 
+    async def _ensure_sampling_owner(self) -> None:
+        if not self._gateway_backend.needs_sampling_transition():
+            return
+        async with self._trainer_lock:
+            await self._gateway_backend.ensure_sampling_owner()
+
     async def _run_sample(
         self,
         request_id: str,
         sequence_ids: list[str],
+        tenant: str,
+        model_path: str | None,
+        sampling_session: SamplingSessionRecord | None,
         payload: dict,
-        lora_name: str | None,
-        lora_path: str | None = None,
+        target,
     ) -> None:
         try:
-            result = await self.backend.sample(payload, lora_name, lora_path)
+            async with self._gateway_backend.sampler_gate.reader(
+                ensure_sampling_owner=self._ensure_sampling_owner,
+            ):
+                # Re-validate after acquiring reader slot in case a weight sync advanced the live version while waiting.
+                self._gateway_backend.validate_sample_target(tenant, model_path, sampling_session)
+                result = await self._gateway_backend.sample(payload, target)
         except asyncio.CancelledError:
             self.futures.fail(request_id, "cancelled", "user")
-        except UserInputError as error:
+        except (UserInputError, OwnershipError) as error:
             self.futures.fail(request_id, str(error), "user")
         else:
             if "error" in result:

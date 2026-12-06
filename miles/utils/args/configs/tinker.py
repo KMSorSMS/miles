@@ -1,9 +1,25 @@
+from typing import Literal
+
 from miles.utils.args.schema import A, Arg, BaseConfig
 
 
 class TinkerConfig(BaseConfig):
     tinker_lora_groups: list[str] | None = None
 
+    tinker_training_mode: A[
+        Literal["lora", "full_ft"],
+        Arg(
+            type_parser=str,
+            choices=("lora", "full_ft"),
+            help="Training mode served by serve_tinker.py: lora (multi-LoRA) or full_ft (single-tenant full fine-tuning)",
+        ),
+    ] = "lora"
+    tinker_sampler_drain_timeout_s: A[
+        float,
+        Arg(
+            help="Seconds to wait for in-flight sampling requests to drain before a full-FT weight sync",
+        ),
+    ] = 300.0
     tinker_server_host: A[str, Arg()] = "0.0.0.0"
     tinker_server_port: A[int, Arg()] = 10613
     tinker_base_model: A[

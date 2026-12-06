@@ -613,6 +613,24 @@ class TrainerController:
     async def unload_slot(self, slot: int) -> list:
         return await self._execute_slots("unload_slot", slot=slot)
 
+    async def save_tinker_state(self, root: str, name: str, tenant_digest: str, metadata: dict) -> list:
+        return await self._execute_slots(
+            "save_tinker_state", root=root, name=name, tenant_digest=tenant_digest, metadata=metadata
+        )
+
+    async def load_tinker_state(self, path: str, load_optimizer: bool, expected_metadata: dict) -> list:
+        return await self._execute_slots(
+            "load_tinker_state", path=path, load_optimizer=load_optimizer, expected_metadata=expected_metadata
+        )
+
+    async def reset_to_base(self) -> list:
+        return await self._execute_slots("reset_to_base")
+
+    async def export_tinker_hf(self, root: str, name: str, tenant_digest: str, metadata: dict) -> list:
+        return await self._execute_slots(
+            "export_tinker_hf", root=root, name=name, tenant_digest=tenant_digest, metadata=metadata
+        )
+
     async def get_train_parallel_config(self) -> TrainParallelConfig | None:
         return (await self._execute_first_alive("get_train_parallel_config"))[0]
 

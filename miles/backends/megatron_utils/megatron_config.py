@@ -479,7 +479,9 @@ def resolve_args_checkpoint_load(args: Namespace, *, role: str) -> bool:
         args.no_load_optim = True
         args.no_load_rng = True
         args.finetune = True
-        args.load = args.ref_load
+        args.load = args.ref_load or (
+            args.hf_checkpoint if getattr(args, "entry", None) == "serve" else None
+        )  # config-access-exempt: unit-test namespaces for resolve_args_checkpoint_load omit entry
         if args.ref_ckpt_step is not None:
             args.ckpt_step = args.ref_ckpt_step
         args.start_rollout_id = 0
