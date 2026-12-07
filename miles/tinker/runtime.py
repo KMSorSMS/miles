@@ -1,9 +1,13 @@
 """Translate gateway datums to trainer batches and sampling requests to SGLang."""
 
 import asyncio
+import json
+import os
+import secrets
+import shutil
 from dataclasses import asdict
 from pathlib import Path
-from typing import TextIO
+from typing import Literal, TextIO
 
 import httpx
 
@@ -34,6 +38,8 @@ from tinker.types.topk_logprobs import MASK_LOGPROB
 
 # internal datum key -> trainer batch key
 DATUM_TO_BATCH_KEYS = {"weights": "loss_weights", "advantages": "advantages", "sampling_logprobs": "rollout_log_probs"}
+FULL_FT_MANIFEST_FILENAME = "manifest.json"
+_COMMIT_ID_NBYTES = 8
 
 
 def _pad_to_dp_multiple(slot_datums: list, dp_size: int) -> list:
@@ -46,7 +52,7 @@ def _pad_to_dp_multiple(slot_datums: list, dp_size: int) -> list:
     return slot_datums + [(slot, filler)] * (dp_size - remainder)
 
 
-def _build_train_data(slot_datums: list) -> dict:
+def _build_train_data(slot_datums: list, *, include_adapter_slots: bool = True) -> dict:
     """Miles response_lengths select label positions here, including prompt targets."""
     datums = [datum for _, datum in slot_datums]
     train_data = {
@@ -56,13 +62,29 @@ def _build_train_data(slot_datums: list) -> dict:
         "response_lengths": [datum["target_len"] for datum in datums],
         "total_lengths": [len(datum["tokens"]) for datum in datums],
         "sample_indices": list(range(len(datums))),
-        "adapter_slots": [slot for slot, _ in slot_datums],
         "dynamic_global_batch_size": len(datums),
     }
+    if include_adapter_slots:
+        train_data["adapter_slots"] = [slot for slot, _ in slot_datums]
     for datum_key, batch_key in DATUM_TO_BATCH_KEYS.items():
         if datum_key in datums[0]:
             train_data[batch_key] = [datum[datum_key] for datum in datums]
     return train_data
+
+
+def _unpack_train_outputs(worker_results: list, num_datums: int) -> list[dict] | dict:
+    by_index: dict[int, dict] = {}
+    for worker_result in worker_results:
+        if "error" in worker_result:
+            return worker_result
+        for datum_output in worker_result["per_datum"]:
+            index = int(datum_output["sample_index"])
+            if index not in by_index:
+                by_index[index] = {
+                    "loss": float(datum_output["loss"]),
+                    "logprobs": datum_output["logprobs"].tolist(),
+                }
+    return [by_index[index] for index in range(num_datums)]
 
 
 def commit_adapter(root: str, name: str, written: UncommittedAdapterDir, overwrite: bool) -> None:
@@ -75,7 +97,7 @@ def delete_retired_adapters(root: str) -> None:
 
 
 def take_checkpoint_root(checkpoint_root: str) -> TextIO:
-    """Lock the root for this gateway, then recover every adapter root under it (``<model_id>/<kind>``)."""
+    """Lock the root for this gateway, then recover every checkpoint root under it (``<model_id>/<kind>``)."""
     lock = lock_checkpoint_root(Path(checkpoint_root))
     for adapter_root in Path(checkpoint_root).glob("*/*"):
         if adapter_root.is_dir():
@@ -110,6 +132,98 @@ def resolve_adapter(root: str, name: str, tenant: str, model_id: str) -> dict | 
         "lora_name": format_sglang_lora_name(model_id, name, committed.commit_id),
         "parametrization": asdict(parametrization),
     }
+
+
+def _fsync_path(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def commit_staged_checkpoint(
+    root: str,
+    name: str,
+    staging_dir: str,
+    tenant_digest_hex: str,
+    manifest: dict,
+    *,
+    overwrite: bool,
+) -> str:
+    """Atomically promote a trainer-written staging directory under ``root`` into a committed checkpoint."""
+    root_path = Path(root)
+    staging_path = Path(staging_dir)
+    root_path.mkdir(parents=True, exist_ok=True)
+    commit_id = secrets.token_hex(_COMMIT_ID_NBYTES)
+    physical = root_path / f".{name}.{commit_id}"
+    renamed = False
+    try:
+        os.rename(staging_path, physical)
+        renamed = True
+        tenant_file = physical / TENANT_FILENAME
+        tenant_file.write_text(json.dumps({"tenant_digest": tenant_digest_hex}))
+        manifest_file = physical / FULL_FT_MANIFEST_FILENAME
+        manifest_file.write_text(
+            json.dumps({**manifest, "commit_id": commit_id, "tenant_digest": tenant_digest_hex}, indent=2)
+        )
+        _fsync_path(tenant_file)
+        _fsync_path(manifest_file)
+        _fsync_path(physical)
+    except BaseException:
+        shutil.rmtree(physical if renamed else staging_path, ignore_errors=True)
+        raise
+    commit_adapter_dir(root_path, name, UncommittedAdapterDir(physical, commit_id), overwrite=overwrite)
+    return commit_id
+
+
+def commit_metadata_checkpoint(
+    root: str,
+    name: str,
+    tenant_digest_hex: str,
+    manifest: dict,
+    *,
+    overwrite: bool,
+) -> str:
+    """Atomically commit a lightweight metadata-only checkpoint dir (used for ephemeral Full-FT sampler refs)."""
+    root_path = Path(root)
+    root_path.mkdir(parents=True, exist_ok=True)
+    commit_id = secrets.token_hex(_COMMIT_ID_NBYTES)
+    physical = root_path / f".{name}.{commit_id}"
+    try:
+        physical.mkdir(parents=True)
+        tenant_file = physical / TENANT_FILENAME
+        tenant_file.write_text(json.dumps({"tenant_digest": tenant_digest_hex}))
+        manifest_file = physical / FULL_FT_MANIFEST_FILENAME
+        manifest_file.write_text(
+            json.dumps({**manifest, "commit_id": commit_id, "tenant_digest": tenant_digest_hex}, indent=2)
+        )
+        _fsync_path(tenant_file)
+        _fsync_path(manifest_file)
+        _fsync_path(physical)
+    except BaseException:
+        shutil.rmtree(physical, ignore_errors=True)
+        raise
+    commit_adapter_dir(root_path, name, UncommittedAdapterDir(physical, commit_id), overwrite=overwrite)
+    return commit_id
+
+
+def resolve_full_ft_checkpoint(root: str, name: str, tenant: str | None) -> dict | None:
+    """Resolve a committed Full-FT checkpoint's physical directory and manifest.json."""
+    try:
+        committed = resolve_adapter_dir(Path(root), name, tenant=tenant)
+    except AdapterOwnershipError as error:
+        raise OwnershipError(f"checkpoint {name!r} does not belong to this tenant") from error
+    if committed is None:
+        return None
+    manifest_file = committed.path / FULL_FT_MANIFEST_FILENAME
+    try:
+        manifest = json.loads(manifest_file.read_text())
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise UserInputError(f"cannot read checkpoint {name!r}: {error}") from error
+    if not isinstance(manifest, dict):
+        raise UserInputError(f"checkpoint {name!r} has invalid manifest")
+    return {"path": str(committed.path), "commit_id": committed.commit_id, "manifest": manifest}
 
 
 def resolve_checkpoint_files(root: str, name: str, tenant: str | None) -> dict | None:
@@ -166,24 +280,33 @@ def classify_lora_groups(target_modules, layout: HfLoraTargets) -> dict[str, boo
     return flags
 
 
-class MilesBackend:
-    def __init__(self, trainer, router_url: str, lora_layout: HfLoraTargets, dp_size: int = 1) -> None:
+def _rollout_offload_tags(offload_rollout_level: tuple[str, ...]) -> list[str]:
+    try:
+        from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH, GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_WEIGHTS
+    except ImportError:
+        GPU_MEMORY_TYPE_CUDA_GRAPH = "cuda_graph"
+        GPU_MEMORY_TYPE_KV_CACHE = "kv_cache"
+        GPU_MEMORY_TYPE_WEIGHTS = "weights"
+    tags = [GPU_MEMORY_TYPE_CUDA_GRAPH]
+    if "kv_cache" in offload_rollout_level:
+        tags.append(GPU_MEMORY_TYPE_KV_CACHE)
+    if "weight" in offload_rollout_level:
+        tags.append(GPU_MEMORY_TYPE_WEIGHTS)
+    return tags
+
+
+class _BaseMilesRuntime:
+    """Shared datum batching, trainer RPC dispatch, and SGLang HTTP sampling."""
+
+    _include_adapter_slots: bool = True
+
+    def __init__(self, trainer, router_url: str, dp_size: int = 1) -> None:
         self.trainer = trainer
         self.router_url = router_url
-        self.lora_layout = lora_layout
         self.dp_size = dp_size
-
-    def lora_groups(self, target_modules) -> dict[str, bool]:
-        return classify_lora_groups(target_modules, self.lora_layout)
 
     async def trainer_dead(self) -> bool:
         return await self.trainer.has_errored_cell()
-
-    async def load_slot(self, slot: int, rank: int, alpha: float, source: dict | None = None) -> dict | None:
-        return _slot_failure(await self.trainer.load_slot(slot, rank, alpha, source=source))
-
-    async def unload_slot(self, slot: int) -> dict | None:
-        return _slot_failure(await self.trainer.unload_slot(slot))
 
     async def forward_backward(
         self, batch_id: int, slot_datums: list, loss_fn: str, loss_fn_config: dict
@@ -198,22 +321,14 @@ class MilesBackend:
     async def _execute_batch(
         self, method: str, batch_id: int, slot_datums: list, loss_fn: str, loss_fn_config: dict
     ) -> list[dict] | dict:
-        train_data = _build_train_data(_pad_to_dp_multiple(slot_datums, self.dp_size))
+        train_data = _build_train_data(
+            _pad_to_dp_multiple(slot_datums, self.dp_size),
+            include_adapter_slots=self._include_adapter_slots,
+        )
         train_data["loss_fn"] = loss_fn
         train_data["loss_fn_config"] = loss_fn_config
         worker_results = await self._call_trainer(method, batch_id, train_data)
-        by_index: dict[int, dict] = {}
-        for worker_result in worker_results:
-            if "error" in worker_result:
-                return worker_result
-            for datum_output in worker_result["per_datum"]:
-                index = int(datum_output["sample_index"])
-                if index not in by_index:
-                    by_index[index] = {
-                        "loss": float(datum_output["loss"]),
-                        "logprobs": datum_output["logprobs"].tolist(),
-                    }
-        return [by_index[index] for index in range(len(slot_datums))]
+        return _unpack_train_outputs(worker_results, len(slot_datums))
 
     async def _call_trainer(self, method: str, batch_id: int, train_data: dict) -> list:
         store = object_store.get_instance()
@@ -229,60 +344,9 @@ class MilesBackend:
         worker_results = await self.trainer.optim_step(adam_params_by_slot=adam_params_by_slot)
         return worker_results[0]
 
-    async def save_slot(
-        self, slot: int, root: str, name: str, tenant_digest: str, parametrization_fields: dict
-    ) -> UncommittedAdapterDir:
-        """The uncommitted state every rank agreed on; a failed save raises."""
-        worker_results = await self.trainer.save_slot(
-            slot=slot,
-            root=root,
-            name=name,
-            tenant_digest=tenant_digest,
-            parametrization_fields=parametrization_fields,
-        )
-        return worker_results[0]
-
-    async def export_slot(
-        self, slot: int, root: str, name: str, tenant_digest: str, parametrization_fields: dict
-    ) -> UncommittedAdapterDir:
-        """The uncommitted export every rank agreed on; a worker failure raises out of the trainer call."""
-        results = await self.trainer.export_slot(
-            slot=slot,
-            root=root,
-            name=name,
-            tenant_digest=tenant_digest,
-            parametrization_fields=parametrization_fields,
-        )
-        return results[0]
-
-    async def export_external(
-        self,
-        slot: int,
-        root: str,
-        name: str,
-        tenant_digest: str,
-        parametrization_fields: dict,
-        age_encryption_recipients: list[str],
-    ) -> UncommittedAdapterDir:
-        worker_results = await self.trainer.export_external_slot(
-            slot=slot,
-            root=root,
-            name=name,
-            tenant_digest=tenant_digest,
-            parametrization_fields=parametrization_fields,
-            age_encryption_recipients=age_encryption_recipients,
-        )
-        return worker_results[0]
-
-    commit_adapter = staticmethod(commit_adapter)
-    delete_retired_adapters = staticmethod(delete_retired_adapters)
-    resolve_adapter = staticmethod(resolve_adapter)
-    resolve_checkpoint_files = staticmethod(resolve_checkpoint_files)
-    delete_adapter = staticmethod(delete_adapter)
-
     # -------- sampling --------
 
-    async def sample(self, payload: dict, lora_name: str | None, lora_path: str | None = None) -> dict:
+    async def sample(self, payload: dict, lora_name: str | None = None, lora_path: str | None = None) -> dict:
         request = self._generate_request(payload, lora_name, lora_path)
         try:
             responses = await asyncio.gather(
@@ -341,7 +405,227 @@ class MilesBackend:
         return request
 
 
+class MilesBackend(_BaseMilesRuntime):
+    """Multi-LoRA Miles runtime (signature and behavior preserved for backward compatibility)."""
+
+    _include_adapter_slots = True
+
+    def __init__(self, trainer, router_url: str, lora_layout: HfLoraTargets, dp_size: int = 1) -> None:
+        super().__init__(trainer, router_url, dp_size=dp_size)
+        self.lora_layout = lora_layout
+
+    def lora_groups(self, target_modules) -> dict[str, bool]:
+        return classify_lora_groups(target_modules, self.lora_layout)
+
+    async def load_slot(self, slot: int, rank: int, alpha: float, source: dict | None = None) -> dict | None:
+        return _slot_failure(await self.trainer.load_slot(slot, rank, alpha, source=source))
+
+    async def unload_slot(self, slot: int) -> dict | None:
+        return _slot_failure(await self.trainer.unload_slot(slot))
+
+    async def save_slot(
+        self, slot: int, root: str, name: str, tenant_digest: str, parametrization_fields: dict
+    ) -> UncommittedAdapterDir:
+        """The uncommitted state every rank agreed on; a failed save raises."""
+        worker_results = await self.trainer.save_slot(
+            slot=slot,
+            root=root,
+            name=name,
+            tenant_digest=tenant_digest,
+            parametrization_fields=parametrization_fields,
+        )
+        return worker_results[0]
+
+    async def export_slot(
+        self, slot: int, root: str, name: str, tenant_digest: str, parametrization_fields: dict
+    ) -> UncommittedAdapterDir:
+        """The uncommitted export every rank agreed on; a worker failure raises out of the trainer call."""
+        results = await self.trainer.export_slot(
+            slot=slot,
+            root=root,
+            name=name,
+            tenant_digest=tenant_digest,
+            parametrization_fields=parametrization_fields,
+        )
+        return results[0]
+
+    async def export_external(
+        self,
+        slot: int,
+        root: str,
+        name: str,
+        tenant_digest: str,
+        parametrization_fields: dict,
+        age_encryption_recipients: list[str],
+    ) -> UncommittedAdapterDir:
+        worker_results = await self.trainer.export_external_slot(
+            slot=slot,
+            root=root,
+            name=name,
+            tenant_digest=tenant_digest,
+            parametrization_fields=parametrization_fields,
+            age_encryption_recipients=age_encryption_recipients,
+        )
+        return worker_results[0]
+
+    commit_adapter = staticmethod(commit_adapter)
+    delete_retired_adapters = staticmethod(delete_retired_adapters)
+    resolve_adapter = staticmethod(resolve_adapter)
+    resolve_checkpoint_files = staticmethod(resolve_checkpoint_files)
+    delete_adapter = staticmethod(delete_adapter)
+
+
+class MilesFullFTRuntime(_BaseMilesRuntime):
+    """Full Fine-Tuning Miles runtime with NCCL weight sync and optional colocated GPU handoff.
+
+    Holds no locks of its own: callers always serialize mutations under
+    TinkerService._trainer_lock -> SamplerGate.exclusive().
+    """
+
+    _include_adapter_slots = False
+
+    def __init__(
+        self,
+        trainer,
+        inference_controller,
+        router_url: str,
+        *,
+        dp_size: int = 1,
+        colocate: bool = False,
+        offload_train: bool = False,
+        offload_rollout: bool = False,
+        offload_rollout_level: tuple[str, ...] | list[str] = ("kv_cache", "weight"),
+        colocate_memory_peak_device: str = "cpu",
+        pause_generation_mode: str = "retract",
+    ) -> None:
+        super().__init__(trainer, router_url, dp_size=dp_size)
+        self.inference_controller = inference_controller
+        self.colocate = colocate
+        self.offload_train = offload_train
+        self.offload_rollout = offload_rollout
+        self.offload_rollout_level = tuple(offload_rollout_level)
+        self.colocate_memory_peak_device = colocate_memory_peak_device
+        self.pause_generation_mode = pause_generation_mode
+        self.gpu_owner: Literal["sampling", "training"] = "sampling"
+
+    async def _offload_trainer(self) -> None:
+        if self.offload_train:
+            await self.trainer.offload()
+        else:
+            await self.trainer.clear_memory()
+
+    async def _broadcast_weights(self, *, rollout_id: int) -> None:
+        info = await self.inference_controller.start_update_weights()
+        try:
+            output = await self.trainer.update_weights(info=info, rollout_id=rollout_id)
+        except BaseException:
+            await self.inference_controller.abort_update_weights()
+            raise
+        await self.inference_controller.end_update_weights(
+            snapshot_cell_id_to_hashes=info.snapshot_cell_id_to_hashes,
+            failed_cell_ids=output.failed_cell_ids,
+            collect_checksums=False,
+        )
+
+    async def initial_weight_sync(self) -> None:
+        """Startup NCCL broadcast so SGLang cells exit StatePendingWeights and register with router."""
+        await self._broadcast_weights(rollout_id=0)
+        if self.offload_rollout:
+            await self.inference_controller.onload_kv()
+        self.gpu_owner = "sampling"
+
+    async def ensure_gpu_owner(self, target: Literal["sampling", "training"]) -> None:
+        """Transition colocated GPUs between sampling and training; no-op when not colocated."""
+        if not self.colocate or self.gpu_owner == target:
+            return
+        if target == "training":
+            if self.offload_rollout:
+                if self.colocate_memory_peak_device == "gpu":
+                    await self.inference_controller.offload_kv()
+                    if self.offload_train:
+                        await self.trainer.onload()
+                    await self.inference_controller.offload_weights()
+                else:
+                    await self.inference_controller.offload(tags=_rollout_offload_tags(self.offload_rollout_level))
+                    if self.offload_train:
+                        await self.trainer.onload()
+            elif self.offload_train:
+                await self.trainer.onload()
+            self.gpu_owner = "training"
+            return
+
+        # target == "sampling" without a weight broadcast
+        await self._offload_trainer()
+        if self.offload_rollout:
+            await self.inference_controller.onload_weights()
+            await self.inference_controller.onload_kv()
+        self.gpu_owner = "sampling"
+
+    async def sync_weights_to_sampler(self, *, weight_version: int) -> None:
+        """Broadcast full trained weights from Megatron to SGLang under SamplerGate.exclusive()."""
+        if self.colocate:
+            was_training = self.gpu_owner == "training"
+            if was_training:
+                if self.colocate_memory_peak_device == "gpu":
+                    await self.trainer.clear_memory()
+                    await self.inference_controller.onload_weights()
+                    await self._offload_trainer()
+                else:
+                    await self._offload_trainer()
+                    if self.offload_rollout:
+                        await self.inference_controller.onload_weights()
+            else:
+                await self.inference_controller.flush_cache()
+            await self._broadcast_weights(rollout_id=weight_version)
+            if was_training and self.offload_rollout:
+                await self.inference_controller.onload_kv()
+            self.gpu_owner = "sampling"
+            return
+
+        # Disaggregated GPUs: WeightUpdater owns pause_generation -> flush_cache -> broadcast -> continue_generation.
+        await self._broadcast_weights(rollout_id=weight_version)
+        self.gpu_owner = "sampling"
+
+    async def abort_inflight_samples(self) -> None:
+        await self.inference_controller.abort_all()
+
+    async def reset_to_base(self) -> dict | None:
+        return _slot_failure(await self.trainer.reset_to_base())
+
+    async def save_tinker_state(self, *, root: str, name: str, tenant_digest: str, metadata: dict) -> dict:
+        worker_results = await self.trainer.save_tinker_state(
+            root=root, name=name, tenant_digest=tenant_digest, metadata=metadata
+        )
+        return _rank0_or_error(worker_results)
+
+    async def load_tinker_state(self, *, path: str, load_optimizer: bool, expected_metadata: dict) -> dict | None:
+        worker_results = await self.trainer.load_tinker_state(
+            path=path, load_optimizer=load_optimizer, expected_metadata=expected_metadata
+        )
+        return _rank0_or_error(worker_results)
+
+    async def export_tinker_hf(self, *, root: str, name: str, tenant_digest: str, metadata: dict) -> dict:
+        worker_results = await self.trainer.export_tinker_hf(
+            root=root, name=name, tenant_digest=tenant_digest, metadata=metadata
+        )
+        return _rank0_or_error(worker_results)
+
+    commit_staged_checkpoint = staticmethod(commit_staged_checkpoint)
+    commit_metadata_checkpoint = staticmethod(commit_metadata_checkpoint)
+    resolve_checkpoint = staticmethod(resolve_full_ft_checkpoint)
+    resolve_checkpoint_files = staticmethod(resolve_checkpoint_files)
+    delete_checkpoint = staticmethod(delete_adapter)
+    delete_retired = staticmethod(delete_retired_adapters)
+
+
 def _slot_failure(worker_results: list) -> dict | None:
+    return next((result for result in worker_results if result is not None), None)
+
+
+def _rank0_or_error(worker_results: list) -> dict | None:
+    for result in worker_results:
+        if isinstance(result, dict) and "error" in result:
+            return result
     return next((result for result in worker_results if result is not None), None)
 
 

@@ -135,3 +135,42 @@ class TestTrainerTokenBudget:
         else:
             await with_disposer(serve_tinker.serve, args)
             assert tinker_startup.trainer.request is not None
+
+
+    async def test_full_ft_startup_allows_raw_ref_load_and_runs_initial_weight_sync(
+        self, tinker_startup: SimpleNamespace
+    ) -> None:
+        """Full-FT raw mode loads from --ref-load != --hf-checkpoint and performs initial_weight_sync."""
+        args = tinker_startup.args
+        args.tinker_training_mode = "full_ft"
+        args.multi_lora = False
+        args.multi_lora_n_adapters = 0
+        args.lora_rank = 0
+        args.lora_adapter_path = None
+        args.megatron_to_hf_mode = "raw"
+        args.ref_load = "base-model-torch-dist"
+        args.raw_megatron.base_args["bf16"] = True
+        args.raw_megatron.base_args["fp16"] = False
+
+        sync_calls: list[str] = []
+
+        async def _start_update_weights():
+            sync_calls.append("start_update_weights")
+            return SimpleNamespace(snapshot_cell_id_to_hashes={"cell-0": "h0"})
+
+        async def _end_update_weights(**kwargs):
+            sync_calls.append("end_update_weights")
+            return []
+
+        async def _update_weights(*, info, rollout_id: int):
+            sync_calls.append(f"update_weights:{rollout_id}")
+            return SimpleNamespace(weight_version=rollout_id, failed_cell_ids=())
+
+        tinker_startup.controller.start_update_weights = _start_update_weights
+        tinker_startup.controller.end_update_weights = _end_update_weights
+        tinker_startup.trainer.update_weights = _update_weights
+
+        await with_disposer(serve_tinker.serve, args)
+
+        assert tinker_startup.trainer.request.ckpt_load_config.load == "base-model-torch-dist"
+        assert sync_calls == ["start_update_weights", "update_weights:0", "end_update_weights"]

@@ -187,6 +187,7 @@ class MegatronArgsNamespace(EnhancedArgparseNamespace):
     backend_name: Literal["megatron"]
     _mutable_fields: ClassVar[frozenset[str]] = frozenset(
         {
+            "async_save",
             "ckpt_format",
             "ckpt_step",
             "consumed_train_samples",
@@ -198,9 +199,12 @@ class MegatronArgsNamespace(EnhancedArgparseNamespace):
             "modelopt_enabled",
             "no_load_optim",
             "no_load_rng",
+            "no_save_optim",
+            "no_save_rng",
             "padded_vocab_size",
             "pretrained_checkpoint",
             "rank",
+            "save",
             "skipped_train_samples",
             "train_iters",
             "vocab_size",
@@ -479,7 +483,9 @@ def resolve_args_checkpoint_load(args: Namespace, *, role: str) -> bool:
         args.no_load_optim = True
         args.no_load_rng = True
         args.finetune = True
-        args.load = args.ref_load
+        args.load = args.ref_load or (
+            args.hf_checkpoint if getattr(args, "entry", None) == "serve" else None
+        )  # config-access-exempt: unit-test namespaces for resolve_args_checkpoint_load omit entry
         if args.ref_ckpt_step is not None:
             args.ckpt_step = args.ref_ckpt_step
         args.start_rollout_id = 0

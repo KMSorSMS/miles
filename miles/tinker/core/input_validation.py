@@ -25,6 +25,25 @@ def validate_model_config(lora_config: dict, config: GatewayConfig) -> None:
         raise UserInputError(f"lora_config.rank must be an integer in [1, {config.max_lora_rank}], got {rank!r}")
 
 
+def validate_full_ft_model_config(lora_config: dict | None) -> None:
+    """Accept canonical lora_config=None or SDK 0.36.0 compat alias lora_config.rank==0."""
+    if lora_config is None:
+        return
+    if not isinstance(lora_config, dict):
+        raise UserInputError(f"lora_config must be an object or null, got {type(lora_config).__name__}")
+    rank = lora_config.get("rank")
+    if type(rank) is not int or rank != 0:
+        raise UserInputError(
+            f"this gateway is running in full_ft mode and does not support LoRA (got lora_config.rank={rank!r}); "
+            "pass lora_config=None or rank=0"
+        )
+    if lora_config.get("seed") is not None:
+        raise UserInputError("lora_config.seed is not supported in full_ft mode")
+    for field in ("train_attn", "train_mlp", "train_unembed"):
+        if lora_config.get(field) is False:
+            raise UserInputError(f"lora_config.{field}=False is not supported in full_ft mode")
+
+
 def validate_batch_payload(op: CommandOp, payload: dict, config: GatewayConfig) -> None:
     if not op.is_batch():
         return
@@ -113,7 +132,13 @@ def validate_seq_id(value, name: str, minimum: int = 1) -> int:
 
 def validate_checkpoint_segment(segment: str) -> None:
     """Reject client path segments that could escape the checkpoint root."""
-    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", segment) is None:
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", segment) is None or ".." in segment:
+        raise UserInputError(f"invalid checkpoint path segment {segment!r}")
+
+
+def validate_model_id_segment(segment: str) -> None:
+    """Validate the model_id segment of a tinker:// URI; allows ':' for create-via-load IDs (session:train:seq)."""
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", segment) is None or ".." in segment:
         raise UserInputError(f"invalid checkpoint path segment {segment!r}")
 
 

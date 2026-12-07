@@ -11,9 +11,10 @@ from miles.ray.specs.inference import compute_router_providers, create_inference
 from miles.ray.specs.train import ACTOR_ROLE, compute_trainer_configs
 from miles.ray.train.init_request import TrainerControllerInitRequest
 from miles.tinker.arguments import configure_tinker_args, validate_tinker_args
+from miles.tinker.core.full_ft_backend import FullFTGatewayBackend
 from miles.tinker.core.service import TinkerService
 from miles.tinker.core.types import GatewayConfig
-from miles.tinker.runtime import MilesBackend, take_checkpoint_root
+from miles.tinker.runtime import MilesBackend, MilesFullFTRuntime, take_checkpoint_root
 from miles.tinker.server.app import build_app
 from miles.tinker.server.encoding import assert_installed_sdk_version
 from miles.utils.args.trainer_utils import compute_trainer_ckpt_load_config
@@ -29,13 +30,18 @@ logger = logging.getLogger(__name__)
 
 async def serve(args, *, disposer: Disposer):
     assert_installed_sdk_version()
-    assert args.multi_lora, "serve_tinker requires --multi-lora-n-adapters > 0"
+    mode = args.tinker_training_mode
+    if mode == "lora":
+        assert args.multi_lora, "serve_tinker requires --multi-lora-n-adapters > 0"
     validate_tinker_args(args)
     trainer_configs = compute_trainer_configs(args)
     [actor_config] = [config for config in trainer_configs if config.role == ACTOR_ROLE]
     ckpt_load_config = compute_trainer_ckpt_load_config(args, actor_config)
     assert ckpt_load_config is not None
-    assert ckpt_load_config.load == args.hf_checkpoint, "Tinker trainers and engines must load the same frozen HF base"
+    if mode == "lora":
+        assert ckpt_load_config.load == args.hf_checkpoint, "Tinker trainers and engines must load the same frozen HF base"
+    else:
+        assert args.hf_checkpoint is not None, "Full-FT Tinker requires --hf-checkpoint"
     full_hf_config = load_hf_config(args.hf_checkpoint)
     hf_config = full_hf_config.get_text_config()
     max_tokens_per_datum = hf_config.max_position_embeddings
@@ -77,25 +83,6 @@ async def serve(args, *, disposer: Disposer):
     await trainer.init(trainer_request)
     disposer.add(trainer)
 
-    lora_layout = get_hf_lora_targets(full_hf_config.to_dict())
-    config = GatewayConfig(
-        base_model=args.tinker_base_model or args.hf_checkpoint,
-        n_slots=args.multi_lora_n_adapters,
-        checkpoint_root=args.tinker_checkpoint_root,
-        public_url=args.tinker_public_url,
-        vocab_size=hf_config.vocab_size,
-        exports_tinker_names=bool(lora_layout.tinker_name_renames),
-        max_tokens_per_datum=max_tokens_per_datum,
-        max_tokens_per_sample=max_tokens_per_sample,
-        lora_alpha=args.lora_alpha,
-        lora_type=args.lora_type,
-        experts_shared_outer_loras=args.experts_shared_outer_loras,
-        base_model_fingerprint=base_model_fingerprint(hf_config.to_dict()),
-        max_lora_rank=args.lora_rank,
-        trains_attn="attn" in args.tinker_lora_groups,
-        trains_mlp="mlp" in args.tinker_lora_groups,
-        trains_unembed="unembed" in args.tinker_lora_groups,
-    )
     router_url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}"
     actor_world_size = args.actor_num_nodes * args.actor_num_gpus_per_node
     dp_size = actor_world_size // (
@@ -103,14 +90,69 @@ async def serve(args, *, disposer: Disposer):
         * args.raw_megatron.base_args["pipeline_model_parallel_size"]
         * args.raw_megatron.base_args["context_parallel_size"]
     )
-    service = TinkerService(MilesBackend(trainer, router_url, lora_layout, dp_size=dp_size), config)
+
+    if mode == "lora":
+        lora_layout = get_hf_lora_targets(full_hf_config.to_dict())
+        config = GatewayConfig(
+            base_model=args.tinker_base_model or args.hf_checkpoint,
+            n_slots=args.multi_lora_n_adapters,
+            checkpoint_root=args.tinker_checkpoint_root,
+            public_url=args.tinker_public_url,
+            vocab_size=hf_config.vocab_size,
+            exports_tinker_names=bool(lora_layout.tinker_name_renames),
+            training_mode="lora",
+            max_tokens_per_datum=max_tokens_per_datum,
+            max_tokens_per_sample=max_tokens_per_sample,
+            lora_alpha=args.lora_alpha,
+            lora_type=args.lora_type,
+            experts_shared_outer_loras=args.experts_shared_outer_loras,
+            base_model_fingerprint=base_model_fingerprint(hf_config.to_dict()),
+            max_lora_rank=args.lora_rank,
+            trains_attn="attn" in args.tinker_lora_groups,
+            trains_mlp="mlp" in args.tinker_lora_groups,
+            trains_unembed="unembed" in args.tinker_lora_groups,
+        )
+        service = TinkerService(MilesBackend(trainer, router_url, lora_layout, dp_size=dp_size), config)
+    else:
+        config = GatewayConfig(
+            base_model=args.tinker_base_model or args.hf_checkpoint,
+            n_slots=1,
+            checkpoint_root=args.tinker_checkpoint_root,
+            public_url=args.tinker_public_url,
+            vocab_size=hf_config.vocab_size,
+            exports_tinker_names=False,
+            training_mode="full_ft",
+            sampler_drain_timeout_s=args.tinker_sampler_drain_timeout_s,
+            max_tokens_per_datum=max_tokens_per_datum,
+            max_tokens_per_sample=max_tokens_per_sample,
+            base_model_fingerprint=base_model_fingerprint(hf_config.to_dict()),
+            max_lora_rank=0,
+            trains_attn=True,
+            trains_mlp=True,
+            trains_unembed=True,
+        )
+        runtime = MilesFullFTRuntime(
+            trainer,
+            inference_controller,
+            router_url,
+            dp_size=dp_size,
+            colocate=bool(args.colocate),
+            offload_train=bool(args.offload_train),
+            offload_rollout=bool(args.offload_rollout),
+            offload_rollout_level=args.offload_rollout_level,
+            colocate_memory_peak_device=args.colocate_memory_peak_device,
+            pause_generation_mode=args.pause_generation_mode,
+        )
+        # Sync initial weights so SGLang cells exit StatePendingWeights and register with router.
+        await runtime.initial_weight_sync()
+        service = TinkerService(FullFTGatewayBackend(runtime, config), config)
 
     server = uvicorn.Server(
         uvicorn.Config(
             build_app(service), host=args.tinker_server_host, port=args.tinker_server_port, log_level="info"
         )
     )
-    logger.info(f"tinker gateway serving {config.base_model} on :{args.tinker_server_port}")
+    logger.info(f"tinker gateway ({mode}) serving {config.base_model} on :{args.tinker_server_port}")
     # supervise both: a crashed dispatcher must take the HTTP server down with it,
     # not keep answering /healthz while every training future pends forever
     service_task = asyncio.create_task(service.run())
