@@ -39,7 +39,6 @@ class FullFTGatewayBackend:
         self._trainer_matches_engine: bool = True
         self._weights_dirty: bool = False
         self._live_sampler_paths: set[str] = set()
-        self._live_sampler_tenant: str | None = None
 
     def client_config(self) -> dict:
         # Instructs Tinker SDK 0.36.0 create_training_client_from_state* to use single-step
@@ -90,8 +89,18 @@ class FullFTGatewayBackend:
             if isinstance(result, dict) and "error" in result:
                 return result
             self._weights_dirty = False
-            # SGLang still holds the previous model's weights until publish_sampler_weights syncs.
             self._trainer_matches_engine = False
+            self._engine_is_base = False
+            next_version = self.live_weight_version + 1
+            async with self.sampler_gate.exclusive(
+                drain_timeout_s=self.config.sampler_drain_timeout_s,
+                on_drain_timeout=self.abort_inflight_samples,
+            ):
+                await self.runtime.sync_weights_to_sampler(weight_version=next_version)
+                self.live_weight_version = next_version
+                self._engine_is_base = True
+                self._trainer_matches_engine = True
+                self._live_sampler_paths.clear()
         return None
 
     async def init_model_from_state(self, record: ModelRecord, load_payload: dict) -> dict | None:
@@ -103,7 +112,6 @@ class FullFTGatewayBackend:
         self._trainer_matches_engine = False
         self._engine_is_base = False
         self._live_sampler_paths.clear()
-        self._live_sampler_tenant = None
         # Monotonically advance live_weight_version so any lingering sampling sessions fail fast as stale.
         self.live_weight_version += 1
         return None
@@ -255,16 +263,12 @@ class FullFTGatewayBackend:
                 self._engine_is_base = False
                 self._trainer_matches_engine = True
                 self._live_sampler_paths.clear()
-                self._live_sampler_tenant = record.tenant
-        else:
-            if self.needs_sampling_transition():
-                async with self.sampler_gate.exclusive(
-                    drain_timeout_s=self.config.sampler_drain_timeout_s,
-                    on_drain_timeout=on_drain_timeout,
-                ):
-                    await self.runtime.ensure_gpu_owner("sampling")
-            if self._live_sampler_tenant is None:
-                self._live_sampler_tenant = record.tenant
+        elif self.needs_sampling_transition():
+            async with self.sampler_gate.exclusive(
+                drain_timeout_s=self.config.sampler_drain_timeout_s,
+                on_drain_timeout=on_drain_timeout,
+            ):
+                await self.runtime.ensure_gpu_owner("sampling")
 
         digest = tenant_digest(record.tenant)
         sampler_meta = {
@@ -378,12 +382,12 @@ class FullFTGatewayBackend:
 
     def validate_sampling_session_creation(self, tenant: str, model_path: str | None) -> int | None:
         if model_path is None:
-            if not self._engine_is_base or self.live_weight_version != 0:
+            if not self._engine_is_base:
                 raise UserInputError(
                     f"base model sampling is unavailable after full-FT weights updated "
                     f"(engine is at weight version {self.live_weight_version})"
                 )
-            return 0
+            return self.live_weight_version
         model_id, kind, name = parse_tinker_path(model_path)
         if kind != "sampler_weights":
             raise UserInputError(
@@ -418,7 +422,7 @@ class FullFTGatewayBackend:
                     "create a new sampling client"
                 )
             if sampling_session.model_path is None:
-                if not self._engine_is_base or self.live_weight_version != 0:
+                if not self._engine_is_base:
                     raise UserInputError(
                         f"base model sampling is unavailable after full-FT weights updated "
                         f"(engine is at weight version {self.live_weight_version})"

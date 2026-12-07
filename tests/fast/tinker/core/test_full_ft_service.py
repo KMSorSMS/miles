@@ -595,3 +595,89 @@ class TestFullFTCheckpointsAndResume:
         assert ok_fut.state == DONE
         assert ok_fut.result["path"] == f"tinker://{m1}/external_weights/hf-v1"
         assert ok_fut.result["size_bytes"] == 10
+
+
+class TestFullFTResetToBaseSync:
+    async def test_reset_to_base_syncs_base_weights_to_sampler_and_rejects_old_base_session(self, full_ft_env) -> None:
+        service, backend, runtime = full_ft_env
+        s1 = service.create_session("t1")
+
+        # v0: initial base_model sampling works
+        base_sess_v0 = service.create_sampling_session(
+            "t1", {"session_id": s1, "sampling_session_seq_id": 0, "model_path": None}
+        )
+        r0_id, _ = service.submit_sample("t1", _sample_payload(sampling_session_id=base_sess_v0, seq_id=0))
+        assert (await _wait(service, "t1", r0_id)).state == DONE
+
+        # Model A trains & publishes weights (v1), then unloads (v2)
+        req_a, m_a = service.create_model("t1", {"base_model": "Qwen/Qwen3.8-27B", "session_id": s1, "model_seq_id": 0})
+        await _wait(service, "t1", req_a)
+        await _wait(service, "t1", service.submit("t1", "optim_step", {"model_id": m_a, "seq_id": 1, "adam_params": dict(ADAM)}))
+        await _wait(
+            service,
+            "t1",
+            service.submit(
+                "t1",
+                "save_weights_for_sampler",
+                {"model_id": m_a, "seq_id": 2, "name": "a-step1", "sampler_path": None, "ttl_seconds": None},
+            ),
+        )
+        assert runtime.named("sync_weights_to_sampler") == [{"weight_version": 1}]
+        assert backend.live_weight_version == 1
+
+        u_req = service.unload_model("t1", m_a)
+        assert (await _wait(service, "t1", u_req)).state == DONE
+        assert backend.live_weight_version == 2
+        assert backend._engine_is_base is False
+
+        # Model B triggers reset_to_base AND pushes restored base weights to SGLang (v3)
+        req_b, m_b = service.create_model("t1", {"base_model": "Qwen/Qwen3.8-27B", "session_id": s1, "model_seq_id": 1})
+        assert (await _wait(service, "t1", req_b)).state == DONE
+        assert len(runtime.named("reset_to_base")) == 1
+        assert runtime.named("sync_weights_to_sampler") == [{"weight_version": 1}, {"weight_version": 3}]
+        assert backend.live_weight_version == 3
+        assert backend._engine_is_base is True
+
+        # Old v0 base_model sampling session must remain rejected (0 != 3)
+        with pytest.raises(UserInputError, match="superseded"):
+            service.submit_sample("t1", _sample_payload(sampling_session_id=base_sess_v0, seq_id=1))
+
+        # Fresh v3 base_model sampling session works immediately
+        base_sess_v3 = service.create_sampling_session(
+            "t1", {"session_id": s1, "sampling_session_seq_id": 1, "model_path": None}
+        )
+        r3_id, _ = service.submit_sample("t1", _sample_payload(sampling_session_id=base_sess_v3, seq_id=0))
+        assert (await _wait(service, "t1", r3_id)).state == DONE
+
+        # Model B Step-0 save_weights_for_sampler skips redundant sync
+        sw_b = await _wait(
+            service,
+            "t1",
+            service.submit(
+                "t1",
+                "save_weights_for_sampler",
+                {"model_id": m_b, "seq_id": 1, "name": "b-step0", "sampler_path": None, "ttl_seconds": None},
+            ),
+        )
+        assert sw_b.state == DONE
+        assert runtime.named("sync_weights_to_sampler") == [{"weight_version": 1}, {"weight_version": 3}]
+
+    async def test_reset_to_base_sync_failure_does_not_mark_engine_as_base(self, full_ft_env) -> None:
+        _, backend, runtime = full_ft_env
+        backend._weights_dirty = True
+        backend._engine_is_base = False
+        backend._trainer_matches_engine = False
+
+        async def _boom(weight_version: int) -> None:
+            raise RuntimeError(f"nccl timeout at v{weight_version}")
+
+        runtime.sync_weights_to_sampler = _boom
+        from miles.tinker.core.types import ModelRecord
+
+        rec = ModelRecord(model_id="m-fail", base_model="Qwen/Qwen3.8-27B", tenant="t1", session_id="s1", slot=0, lora_rank=None, lora_alpha=None, create_request_id="r1", is_lora=False)
+        with pytest.raises(RuntimeError, match="nccl timeout"):
+            await backend.init_model(rec)
+
+        assert backend._weights_dirty is False
+        assert backend._engine_is_base is False
+        assert backend._trainer_matches_engine is False

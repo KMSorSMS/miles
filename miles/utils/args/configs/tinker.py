@@ -3,9 +3,7 @@ from typing import Literal
 from miles.utils.args.schema import A, Arg, BaseConfig
 
 
-class TinkerConfig(BaseConfig):
-    tinker_lora_groups: list[str] | None = None
-
+class TinkerTrainingModeConfig(BaseConfig):
     tinker_training_mode: A[
         Literal["lora", "full_ft"],
         Arg(
@@ -14,6 +12,10 @@ class TinkerConfig(BaseConfig):
             help="Training mode served by serve_tinker.py: lora (multi-LoRA) or full_ft (single-tenant full fine-tuning)",
         ),
     ] = "lora"
+
+
+class TinkerConfig(TinkerTrainingModeConfig):
+    tinker_lora_groups: list[str] | None = None
     tinker_sampler_drain_timeout_s: A[
         float,
         Arg(

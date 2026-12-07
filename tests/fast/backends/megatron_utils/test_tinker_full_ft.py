@@ -298,10 +298,43 @@ class TestValidateTinkerStateDir:
         assert err is None and manifest["format"] == "miles_full_ft_torch_dist"
 
 
-def test_trainer_config_preserves_tinker_training_mode() -> None:
-    from miles.utils.args.runtime import TrainerConfig
+def test_trainer_config_preserves_tinker_training_mode_without_gateway_fields() -> None:
+    from miles.utils.args.runtime import AllConfig, OrchestratorConfig, TrainerConfig
 
-    assert "tinker_training_mode" in TrainerConfig.model_fields
+    for cfg_cls in (AllConfig, OrchestratorConfig, TrainerConfig):
+        assert "tinker_training_mode" in cfg_cls.model_fields
+
+    gateway_only = {
+        "tinker_server_host",
+        "tinker_server_port",
+        "tinker_base_model",
+        "tinker_checkpoint_root",
+        "tinker_public_url",
+        "tinker_sampler_drain_timeout_s",
+        "tinker_lora_groups",
+    }
+    assert gateway_only.issubset(AllConfig.model_fields)
+    assert gateway_only.isdisjoint(TrainerConfig.model_fields)
+    assert gateway_only.isdisjoint(OrchestratorConfig.model_fields)
+
+
+def test_megatron_args_namespace_allows_checkpoint_save_fields_only_under_mutable() -> None:
+    from miles.backends.megatron_utils.megatron_config import MegatronArgsNamespace
+
+    ns = MegatronArgsNamespace(save=None, no_save_optim=True, no_save_rng=False, async_save=True)
+    with pytest.raises(AttributeError, match="immutable"):
+        ns.save = "/tmp/ckpt"
+
+    with ns.mutable():
+        ns.save = "/tmp/ckpt"
+        ns.no_save_optim = False
+        ns.no_save_rng = True
+        ns.async_save = False
+
+    assert ns.save == "/tmp/ckpt"
+    assert ns.no_save_optim is False
+    assert ns.no_save_rng is True
+    assert ns.async_save is False
 
 
 def test_ensure_hdo_state_initialized_on_cpu() -> None:

@@ -187,6 +187,7 @@ class MegatronArgsNamespace(EnhancedArgparseNamespace):
     backend_name: Literal["megatron"]
     _mutable_fields: ClassVar[frozenset[str]] = frozenset(
         {
+            "async_save",
             "ckpt_format",
             "ckpt_step",
             "consumed_train_samples",
@@ -198,9 +199,12 @@ class MegatronArgsNamespace(EnhancedArgparseNamespace):
             "modelopt_enabled",
             "no_load_optim",
             "no_load_rng",
+            "no_save_optim",
+            "no_save_rng",
             "padded_vocab_size",
             "pretrained_checkpoint",
             "rank",
+            "save",
             "skipped_train_samples",
             "train_iters",
             "vocab_size",

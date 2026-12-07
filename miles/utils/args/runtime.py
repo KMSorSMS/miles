@@ -39,7 +39,7 @@ from miles.utils.args.configs.run_uuid import RunUuidConfig
 from miles.utils.args.configs.scaling import ScalingConfig
 from miles.utils.args.configs.session import SessionConfig
 from miles.utils.args.configs.tensorboard import TensorboardConfig
-from miles.utils.args.configs.tinker import TinkerConfig
+from miles.utils.args.configs.tinker import TinkerConfig, TinkerTrainingModeConfig
 from miles.utils.args.configs.train import TrainConfig, TrainRolloutOnlyConfig
 from miles.utils.args.configs.wandb import WandbConfig, WandbRolloutOnlyConfig
 from miles.utils.args.runtime_base import BaseLeafConfig
@@ -60,7 +60,7 @@ class OrchestratorConfig(
     AlgoConfig,
     OnPolicyDistillationConfig,
     LoraConfig,
-    TinkerConfig,
+    TinkerTrainingModeConfig,
     RouterConfig,
     DebugConfig,
     NetworkConfig,
@@ -95,7 +95,7 @@ class TrainerConfig(
     AlgoConfig,
     OnPolicyDistillationConfig,
     LoraConfig,
-    TinkerConfig,
+    TinkerTrainingModeConfig,
     RouterConfig,
     DebugConfig,
     NetworkConfig,

@@ -241,7 +241,7 @@ class TinkerFullFTTrainRayActor(MegatronTrainRayActor):
             "async_save": False,
         }
         try:
-            with self.args.backend.force_all_mutable(), inplace_modify_args(self.args.backend, overrides):
+            with self.args.backend.mutable(), inplace_modify_args(self.args.backend, overrides):
                 save(
                     self.args,
                     save_iteration,
