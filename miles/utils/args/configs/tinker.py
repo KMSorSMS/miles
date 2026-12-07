@@ -22,6 +22,12 @@ class TinkerConfig(TinkerTrainingModeConfig):
             help="Seconds to wait for in-flight sampling requests to drain before a full-FT weight sync",
         ),
     ] = 300.0
+    tinker_deterministic: A[
+        bool,
+        Arg(
+            help="Enable strict L4 bitwise deterministic mode across Megatron, SGLang, Ray workers, and Tinker Gateway",
+        ),
+    ] = False
     tinker_server_host: A[str, Arg()] = "0.0.0.0"
     tinker_server_port: A[int, Arg()] = 10613
     tinker_base_model: A[

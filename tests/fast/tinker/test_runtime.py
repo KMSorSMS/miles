@@ -175,10 +175,17 @@ async def test_forward_only_runs_the_requested_loss():
 
 
 def test_a_pinned_seed_still_gets_one_model_queue_per_sample():
-    from miles.tinker.runtime import _with_sample_seed
+    from miles.tinker.runtime import _SAMPLE_SEED_STRIDE, _with_sample_seed
+
+    def _expected(seed: int, index: int) -> int:
+        if index == 0 and 0 <= seed < (1 << 63):
+            return seed
+        return (seed + index * _SAMPLE_SEED_STRIDE) & 0x7FFFFFFFFFFFFFFF
 
     request = {"sampling_params": {"sampling_seed": 7, "temperature": 0.0}}
-    assert [_with_sample_seed(request, i)["sampling_params"]["sampling_seed"] for i in range(3)] == [7, 8, 9]
+    assert [_with_sample_seed(request, i)["sampling_params"]["sampling_seed"] for i in range(3)] == [
+        _expected(7, i) for i in range(3)
+    ]
     assert request["sampling_params"]["sampling_seed"] == 7
     assert "sampling_seed" not in _with_sample_seed({"sampling_params": {}}, 2)["sampling_params"]
 

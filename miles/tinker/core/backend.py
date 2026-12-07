@@ -13,6 +13,7 @@ class ModelSpec:
     is_lora: bool
     lora_rank: int | None
     lora_alpha: float | None
+    lora_seed: int | None = None
 
 
 @dataclass(frozen=True)

@@ -83,6 +83,8 @@ class GatewayConfig:
     public_url: str | None = None
     lease_timeout_s: float = 300.0  # sessions stale beyond this lose their sampling, models, and slots
     batch_token_budget: int = 262_144  # packing bound per BatchUnit
+    deterministic: bool = False
+    default_lora_seed: int | None = None
 
 
 @dataclass
@@ -106,6 +108,7 @@ class ModelRecord:
     lora_rank: int | None
     lora_alpha: float | None
     create_request_id: str
+    lora_seed: int | None = None
     is_lora: bool = True
     user_metadata: dict | None = None
     optim_step: int = 0

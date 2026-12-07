@@ -542,14 +542,26 @@ async def test_a_failed_window_stops_already_queued_training(service):
 
 
 async def test_unsupported_lora_configs_are_rejected(service):
-    for lora_config in ({"rank": 8, "seed": 7}, {"rank": 8, "train_unembed": True}, {"rank": 8, "train_mlp": False}):
+    for lora_config in (
+        {"rank": 8, "seed": True},
+        {"rank": 8, "seed": 1.5},
+        {"rank": 8, "seed": 1 << 63},
+        {"rank": 8, "seed": -(1 << 63) - 1},
+        {"rank": 8, "train_unembed": True},
+        {"rank": 8, "train_mlp": False},
+    ):
         with pytest.raises(UserInputError):
             service.create_model("tenant", model_payload(service, lora_config=lora_config))
-    _, model_id = service.create_model(
+    req_id, model_id = service.create_model(
         "tenant",
-        model_payload(service, lora_config={"rank": 8, "train_attn": True, "train_mlp": True, "train_unembed": False}),
+        model_payload(
+            service,
+            lora_config={"rank": 8, "seed": 7, "train_attn": True, "train_mlp": True, "train_unembed": False},
+        ),
     )
     assert model_id in service.models
+    assert (await await_settled(service, "tenant", req_id)).state == DONE
+    assert service.backend.named("load_slot")[-1]["seed"] == 7
 
 
 @pytest.mark.parametrize("expire_lease", [False, True])

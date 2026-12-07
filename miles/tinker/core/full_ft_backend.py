@@ -43,7 +43,10 @@ class FullFTGatewayBackend:
     def client_config(self) -> dict:
         # Instructs Tinker SDK 0.36.0 create_training_client_from_state* to use single-step
         # LoadWeightsRequest(session_id, model_seq_id, ...) and bypass its LoRA-only assert.
-        return {"create_model_via_load_weights": True}
+        cfg = {"create_model_via_load_weights": True}
+        if self.config.deterministic:
+            cfg["parallel_fwdbwd_chunks"] = False
+        return cfg
 
     def capabilities_extra(self) -> dict:
         return {"training_mode": "full_ft"}

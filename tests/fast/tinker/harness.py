@@ -95,8 +95,8 @@ class FakeBackend:
     async def trainer_dead(self):
         return self.dead
 
-    async def load_slot(self, slot, rank, alpha, source=None):
-        return self._record("load_slot", slot=slot, rank=rank, alpha=alpha, source=source)
+    async def load_slot(self, slot, rank, alpha, source=None, seed=None):
+        return self._record("load_slot", slot=slot, rank=rank, alpha=alpha, source=source, seed=seed)
 
     async def unload_slot(self, slot):
         return self._record("unload_slot", slot=slot)
