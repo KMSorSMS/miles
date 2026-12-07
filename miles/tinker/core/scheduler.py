@@ -42,8 +42,9 @@ class BarrierUnit:
 
 
 class RequestScheduler:
-    def __init__(self, batch_token_budget: int) -> None:
+    def __init__(self, batch_token_budget: int, *, deterministic: bool = False) -> None:
         self.batch_token_budget = batch_token_budget
+        self.deterministic = deterministic
         self._model_queues: dict[str, ModelRequestQueue] = {}
 
     def add_model_queue(self, model_queue: ModelRequestQueue) -> None:
@@ -67,11 +68,24 @@ class RequestScheduler:
         datums = self._ready_datums()
         barriers = self._ready_barriers()
 
-        datum_seed = min(datums, key=lambda ref: ref.arrival) if datums else None
+        datum_seed = None
+        if datums:
+            first_arrival_by_model = self._first_arrival_by_model(datums)
+            datum_seed = min(
+                datums,
+                key=lambda ref: (
+                    first_arrival_by_model[ref.model_queue.model_id],
+                    ref.request.command.seq_id,
+                    ref.local_index,
+                ),
+            )
         barrier_seed = min(barriers, key=lambda e: e[1].command.arrival) if barriers else None
         if datum_seed is None and barrier_seed is None:
             return None
-        if barrier_seed is not None and (datum_seed is None or barrier_seed[1].command.arrival < datum_seed.arrival):
+        if barrier_seed is not None and (
+            datum_seed is None
+            or barrier_seed[1].command.arrival < first_arrival_by_model[datum_seed.model_queue.model_id]
+        ):
             return self._merge_barriers(barrier_seed, barriers)
         return self._pack_batch(datum_seed, datums)
 
@@ -92,12 +106,35 @@ class RequestScheduler:
             if (barrier := model_queue.ready_barrier()) is not None
         ]
 
+    @staticmethod
+    def _first_arrival_by_model(datums: list[DatumRef]) -> dict[str, int]:
+        first_arrival: dict[str, int] = {}
+        for ref in datums:
+            model_id = ref.model_queue.model_id
+            arrival = ref.arrival
+            if model_id not in first_arrival or arrival < first_arrival[model_id]:
+                first_arrival[model_id] = arrival
+        return first_arrival
+
     def _pack_batch(self, seed: DatumRef, datums: list[DatumRef]) -> BatchUnit:
-        pack_key = seed.request.pack_key()
-        compatible = sorted(
-            (ref for ref in datums if ref.request.pack_key() == pack_key),
-            key=lambda ref: (ref.arrival, ref.local_index),
-        )
+        if self.deterministic:
+            seed_request_id = seed.request.command.request_id
+            compatible = sorted(
+                (ref for ref in datums if ref.request.command.request_id == seed_request_id),
+                key=lambda ref: ref.local_index,
+            )
+        else:
+            pack_key = seed.request.pack_key()
+            matching = [ref for ref in datums if ref.request.pack_key() == pack_key]
+            first_arrival_by_model = self._first_arrival_by_model(matching)
+            compatible = sorted(
+                matching,
+                key=lambda ref: (
+                    first_arrival_by_model[ref.model_queue.model_id],
+                    ref.request.command.seq_id,
+                    ref.local_index,
+                ),
+            )
         picked: list[DatumRef] = []
         tokens = 0
         for ref in compatible:

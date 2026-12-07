@@ -213,7 +213,33 @@ def compute_trainer_pool_id(trainer_id: str) -> str:
     return f"trainer-engine-{trainer_id}"
 
 
+def _is_trainer_deterministic_mode(args) -> bool:
+    backend = getattr(
+        args, "backend", None
+    )  # config-access-exempt: minimal TrainerConfig test doubles may omit backend
+    return bool(
+        getattr(backend, "deterministic_mode", False)
+    )  # config-access-exempt: torchtitan backend config does not declare deterministic_mode
+
+
 def compute_trainer_env_vars(args, ctx: WorkerLaunchContext, *, fp8_scales: str) -> dict[str, str]:
+    nchannels = os.environ.get("SGLANG_DETERMINISTIC_NCCL_NCHANNELS", "8")
+    deterministic_env = (
+        {
+            "CUBLAS_WORKSPACE_CONFIG": ":4096:8",
+            "NVTE_ALLOW_NONDETERMINISTIC_ALGO": "0",
+            "NCCL_ALGO": "Ring",
+            "NCCL_NVLS_ENABLE": "0",
+            # Match SGLang's deterministic NCCL channel pinning so cross-process
+            # Trainer->SGLang weight broadcast communicators agree on channel count,
+            # and keep trainer collective reduction trees fixed across batch sizes.
+            "NCCL_MIN_NCHANNELS": nchannels,
+            "NCCL_MAX_NCHANNELS": nchannels,
+            "PYTHONHASHSEED": "0",
+        }
+        if _is_trainer_deterministic_mode(args)
+        else {}
+    )
     env_vars = {
         # because sglang will always set NCCL_CUMEM_ENABLE to 0
         # we need also set it to 0 to prevent nccl error.
@@ -222,6 +248,7 @@ def compute_trainer_env_vars(args, ctx: WorkerLaunchContext, *, fp8_scales: str)
         "NVSHMEM_DISABLE_NCCL": os.environ.get("NVSHMEM_DISABLE_NCCL", "1"),
         "NVTE_FP8_BLOCK_SCALING_FP32_SCALES": fp8_scales,
         **{name: "1" for name in NOSET_VISIBLE_DEVICES_ENV_VARS_LIST},
+        **deterministic_env,
         **args.train_env_vars,
     }
 

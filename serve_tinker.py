@@ -1,6 +1,8 @@
 import asyncio
 import logging
+from argparse import Namespace
 from contextlib import suppress
+from types import SimpleNamespace
 
 import uvicorn
 
@@ -91,6 +93,17 @@ async def serve(args, *, disposer: Disposer):
         * args.raw_megatron.base_args["context_parallel_size"]
     )
 
+    deterministic = (
+        bool(vars(args).get("tinker_deterministic", False))
+        if isinstance(args, (Namespace, SimpleNamespace))
+        else bool(args.tinker_deterministic)
+    )
+    default_lora_seed = (
+        vars(args).get("seed", args.raw_megatron.base_args.get("seed"))
+        if isinstance(args, (Namespace, SimpleNamespace))
+        else args.seed
+    )
+
     if mode == "lora":
         lora_layout = get_hf_lora_targets(full_hf_config.to_dict())
         config = GatewayConfig(
@@ -111,6 +124,8 @@ async def serve(args, *, disposer: Disposer):
             trains_attn="attn" in args.tinker_lora_groups,
             trains_mlp="mlp" in args.tinker_lora_groups,
             trains_unembed="unembed" in args.tinker_lora_groups,
+            deterministic=deterministic,
+            default_lora_seed=default_lora_seed,
         )
         service = TinkerService(MilesBackend(trainer, router_url, lora_layout, dp_size=dp_size), config)
     else:
@@ -130,6 +145,8 @@ async def serve(args, *, disposer: Disposer):
             trains_attn=True,
             trains_mlp=True,
             trains_unembed=True,
+            deterministic=deterministic,
+            default_lora_seed=default_lora_seed,
         )
         runtime = MilesFullFTRuntime(
             trainer,

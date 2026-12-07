@@ -33,6 +33,8 @@ class MultiLoRAGatewayBackend:
         self.sampler_gate = NoopSamplerGate()
 
     def client_config(self) -> dict:
+        if self.config.deterministic:
+            return {"parallel_fwdbwd_chunks": False}
         return {}
 
     def capabilities_extra(self) -> dict:
@@ -43,12 +45,17 @@ class MultiLoRAGatewayBackend:
         validate_model_config(lora_config, self.config)
         rank = lora_config.get("rank", 32)
         alpha = self.config.lora_alpha if self.config.lora_alpha is not None else float(2 * rank)
-        return ModelSpec(is_lora=True, lora_rank=rank, lora_alpha=alpha)
+        lora_seed = lora_config.get("seed")
+        if lora_seed is None and self.config.deterministic:
+            lora_seed = self.config.default_lora_seed
+        return ModelSpec(is_lora=True, lora_rank=rank, lora_alpha=alpha, lora_seed=lora_seed)
 
     async def trainer_dead(self) -> bool:
         return await self.runtime.trainer_dead()
 
     async def init_model(self, record: ModelRecord) -> dict | None:
+        if record.lora_seed is not None:
+            return await self.runtime.load_slot(record.slot, record.lora_rank, record.lora_alpha, seed=record.lora_seed)
         return await self.runtime.load_slot(record.slot, record.lora_rank, record.lora_alpha)
 
     async def init_model_from_state(self, record: ModelRecord, load_payload: dict) -> dict | None:

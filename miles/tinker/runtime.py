@@ -417,8 +417,10 @@ class MilesBackend(_BaseMilesRuntime):
     def lora_groups(self, target_modules) -> dict[str, bool]:
         return classify_lora_groups(target_modules, self.lora_layout)
 
-    async def load_slot(self, slot: int, rank: int, alpha: float, source: dict | None = None) -> dict | None:
-        return _slot_failure(await self.trainer.load_slot(slot, rank, alpha, source=source))
+    async def load_slot(
+        self, slot: int, rank: int, alpha: float, source: dict | None = None, seed: int | None = None
+    ) -> dict | None:
+        return _slot_failure(await self.trainer.load_slot(slot, rank, alpha, source=source, seed=seed))
 
     async def unload_slot(self, slot: int) -> dict | None:
         return _slot_failure(await self.trainer.unload_slot(slot))
@@ -629,12 +631,19 @@ def _rank0_or_error(worker_results: list) -> dict | None:
     return next((result for result in worker_results if result is not None), None)
 
 
+_SAMPLE_SEED_STRIDE = 0x9E3779B97F4A7C15
+
+
 def _with_sample_seed(request: dict, index: int) -> dict:
-    """Give each sample a distinct seed when the caller pins the request seed."""
+    """Give each sample a distinct non-negative 63-bit seed when the caller pins the request seed.
+
+    Kept in [0, 2**63 - 1] so derived seeds satisfy both Rust sglang-router (u64) and
+    SGLang Python SamplingParams (signed int64).
+    """
     request = dict(request)
     params = dict(request["sampling_params"])
-    if (seed := params.get("sampling_seed")) is not None:
-        params["sampling_seed"] = seed + index
+    if (seed := params.get("sampling_seed")) is not None and (index > 0 or seed < 0 or seed >= (1 << 63)):
+        params["sampling_seed"] = (seed + index * _SAMPLE_SEED_STRIDE) & 0x7FFFFFFFFFFFFFFF
     request["sampling_params"] = params
     return request
 

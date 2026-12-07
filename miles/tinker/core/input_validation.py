@@ -6,8 +6,9 @@ from miles.tinker.core.types import LOSS_FN_INPUTS, LOSS_INPUT_KEYS, CommandOp, 
 
 def validate_model_config(lora_config: dict, config: GatewayConfig) -> None:
     """Reject per-model settings that conflict with the fixed server adapter layout."""
-    if lora_config.get("seed") is not None:
-        raise UserInputError("lora_config.seed is not supported: adapter initialization is not per-model seedable")
+    seed = lora_config.get("seed")
+    if seed is not None and (type(seed) is not int or not -(1 << 63) <= seed <= (1 << 63) - 1):
+        raise UserInputError(f"lora_config.seed must be a 64-bit signed integer, got {seed!r}")
     layout = {
         "train_attn": config.trains_attn,
         "train_mlp": config.trains_mlp,

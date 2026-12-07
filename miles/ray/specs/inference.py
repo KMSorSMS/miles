@@ -487,6 +487,25 @@ def compute_inference_engine_env_vars(
         from miles.utils import dumper_utils
 
         env_vars.update(dumper_utils.get_sglang_env(args))
+    if args.sglang.common_value("enable_deterministic_inference"):
+        # Deterministic inference requires strict batch-invariant matmul (no fallback variant),
+        # no JIT DeepGEMM, fixed FlashInfer prefill split tile, cuBLAS workspace, no NVLS, and fixed hash seed.
+        # Leave NCCL_ALGO unset so SGLang's own attention_hook configures allreduce:tree under TP>1.
+        nchannels = os.environ.get("SGLANG_DETERMINISTIC_NCCL_NCHANNELS", "8")
+        env_vars.update(
+            {
+                "SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_FALLBACK_VARIANT": "false",
+                "SGLANG_ENABLE_JIT_DEEPGEMM": "false",
+                "SGLANG_FLASHINFER_PREFILL_SPLIT_TILE_SIZE": "8192",
+                "CUBLAS_WORKSPACE_CONFIG": ":4096:8",
+                "NCCL_NVLS_ENABLE": "0",
+                # Pin channel count uniformly (including TP=1) to match trainer deterministic env
+                # on cross-process NCCL weight-sync communicators.
+                "NCCL_MIN_NCHANNELS": nchannels,
+                "NCCL_MAX_NCHANNELS": nchannels,
+                "PYTHONHASHSEED": "0",
+            }
+        )
     # Match the trainer's temperature-scaled logprobs on every worker,
     # overriding inherited environment and dumper settings.
     env_vars["SGLANG_RETURN_ORIGINAL_LOGPROB"] = "0"

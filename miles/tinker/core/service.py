@@ -76,7 +76,7 @@ class TinkerService:
             self.backend = backend
         self.config = config
         self.futures = RequestFutureStore()
-        self.scheduler = RequestScheduler(config.batch_token_budget)
+        self.scheduler = RequestScheduler(config.batch_token_budget, deterministic=config.deterministic)
         self.models: dict[str, ModelRecord] = {}
         self.sessions: dict[str, SessionRecord] = {}
         self.sampling_sessions: dict[str, SamplingSessionRecord] = {}
@@ -207,6 +207,7 @@ class TinkerService:
             lora_rank=spec.lora_rank,
             lora_alpha=spec.lora_alpha,
             create_request_id=future.request_id,
+            lora_seed=spec.lora_seed,
             is_lora=spec.is_lora,
             user_metadata=payload.get("user_metadata"),
         )
@@ -730,6 +731,22 @@ class TinkerService:
                 return request_id, sequence_ids
         validate_sample_payload(payload, self.config)
         params = payload["sampling_params"]
+        temperature = params.get("temperature")
+        # Tinker SDK compute_logprobs() sends include_prompt_logprobs=True with
+        # num_samples=1, max_tokens=1 and no seed (defaulting temperature=1.0);
+        # prompt logprobs depend only on the deterministic prefill pass.
+        is_prompt_logprobs_probe = (
+            bool(payload.get("prompt_logprobs") or payload.get("topk_prompt_logprobs"))
+            and payload.get("num_samples", 1) == 1
+            and params.get("max_tokens") == 1
+        )
+        if (
+            self.config.deterministic
+            and not is_prompt_logprobs_probe
+            and (temperature is None or temperature > 0)
+            and params.get("seed") is None
+        ):
+            raise UserInputError("deterministic mode requires an explicit sampling_params.seed when temperature > 0")
         # the shared sampling/training window takes precedence over the requested generation maximum
         payload = payload | {
             "sampling_params": params
