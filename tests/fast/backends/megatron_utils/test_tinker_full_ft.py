@@ -220,7 +220,13 @@ class TestFullFTOptimStep:
             args, [], optimizer, adam, has_accumulated_grads=True
         )
         assert stepped is True
-        assert metrics == {"grad_norm": pytest.approx(2.5)}
+        assert metrics == {
+            "grad_norm": pytest.approx(2.5),
+            "post_clip_grad_norm": pytest.approx(1.0),
+            "grad_clipped": pytest.approx(1.0),
+            "grad_clip_ratio": pytest.approx(0.4),
+            "param_norm": pytest.approx(math.sqrt(2.0)),
+        }
         assert json.dumps(metrics)
         g = sub_opt.param_groups[0]
         assert g["lr"] == pytest.approx(2e-4)

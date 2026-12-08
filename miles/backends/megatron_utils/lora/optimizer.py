@@ -18,6 +18,15 @@ from megatron.core.optimizer.layer_wise_optimizer import LayerWiseDistributedOpt
 from megatron.core.optimizer.optimizer_config import OptimizerConfig
 from megatron.core.process_groups_config import ProcessGroupCollection
 
+from miles.backends.megatron_utils.optim_diagnostics import (
+    clip_metrics,
+    compute_lora_ab_diagnostics,
+    compute_params_norm,
+    extract_lora_ab_pairs,
+    next_diagnostic_step,
+    reset_diagnostic_step,
+)
+
 
 logger = logging.getLogger(__name__)
 
@@ -116,6 +125,7 @@ class SlotOptimizer:
     def __init__(self, args: Namespace, model, slot: int, slot_params: list[torch.nn.Parameter]) -> None:
         self.slot = slot
         self._slot_params = slot_params
+        self._lora_ab_pairs = extract_lora_ab_pairs(model, {id(p) for p in slot_params})
         assert slot_params, f"adapter slot {slot} has no parameters; is this a multi-LoRA model?"
 
         config = OptimizerConfig(
@@ -156,9 +166,7 @@ class SlotOptimizer:
         for child in self._inner.chained_optimizers:
             child.prepare_grads()
 
-    def clip_and_step(self, clip_grad: float) -> dict:
-        """-> {"grad_norm": x} stepped, {"skipped_nonfinite": 1.0} dropped.
-        Collective: the slot's grad norm is all-reduced over the world."""
+    def _clip_and_step_only(self, clip_grad: float) -> dict:
         grads_for_norm = []
         slot_params = []
         for child in self._inner.chained_optimizers:
@@ -172,7 +180,29 @@ class SlotOptimizer:
             clip_grad_by_total_norm_fp32(slot_params, clip_grad, slot_norm, False)
         for child in self._inner.chained_optimizers:
             child.step_with_ready_grads()
-        return {"grad_norm": float(slot_norm)}
+        metrics = clip_metrics(float(slot_norm), float(clip_grad))
+        # Single world all-reduce matching get_grad_norm_fp32 above so ranks whose
+        # _inner.chained_optimizers lengths differ (e.g. PP+MoE) never deadlock.
+        param_norm = compute_params_norm(slot_params, group=None)
+        if param_norm is not None:
+            metrics["param_norm"] = param_norm
+        return metrics
+
+    def collect_lora_diagnostics(self) -> dict[str, float]:
+        """Compute LoRA B/A norm ratio and periodic spectral rank utilization on current weights."""
+        step = next_diagnostic_step(self)
+        ab_pairs = getattr(
+            self, "_lora_ab_pairs", ()
+        )  # config-access-exempt: unit tests may construct SlotOptimizer via __new__ without _lora_ab_pairs
+        return compute_lora_ab_diagnostics(ab_pairs, include_spectral=(step == 1 or step % 50 == 0))
+
+    def clip_and_step(self, clip_grad: float) -> dict:
+        """-> {"grad_norm": x, ...} stepped, {"skipped_nonfinite": 1.0} dropped.
+        Collective: the slot's grad norm is all-reduced over the world."""
+        metrics = self._clip_and_step_only(clip_grad)
+        if "grad_norm" in metrics:
+            metrics.update(self.collect_lora_diagnostics())
+        return metrics
 
     def allgather_params(self) -> None:
         self._inner.allgather_params()
@@ -186,6 +216,7 @@ class SlotOptimizer:
 
     def reset_adam_state(self) -> None:
         """Drop the Adam moments and step, keeping the masters: the state of a slot that never stepped."""
+        reset_diagnostic_step(self)
         for child in self._inner.chained_optimizers:
             child.optimizer.state.clear()
             for group in child.optimizer.param_groups:
@@ -234,12 +265,22 @@ def step_slot_optimizers(
         slot_optimizers[slot].apply_adam_params(adam_params_by_slot[slot])
         slot_optimizers[slot].prepare_grads()
 
-    outcomes = {
-        slot: slot_optimizers[slot].clip_and_step(adam_params_by_slot[slot]["grad_clip_norm"]) for slot in slots
-    }
+    outcomes = {}
+    for slot in slots:
+        opt = slot_optimizers[slot]
+        clip_grad = adam_params_by_slot[slot]["grad_clip_norm"]
+        if type(opt).clip_and_step is SlotOptimizer.clip_and_step:
+            outcomes[slot] = opt._clip_and_step_only(clip_grad)
+        else:
+            outcomes[slot] = opt.clip_and_step(clip_grad)
     for slot in slots:
         slot_optimizers[slot].zero_grads()
     for slot in slots:
         if "grad_norm" in outcomes[slot]:
-            slot_optimizers[slot].allgather_params()
+            opt = slot_optimizers[slot]
+            opt.allgather_params()
+            # Measure LoRA A/B diagnostics strictly after allgather_params so all
+            # DP-sharded adapter weights reflect the post-step parameters.
+            if type(opt).clip_and_step is SlotOptimizer.clip_and_step:
+                outcomes[slot].update(opt.collect_lora_diagnostics())
     return outcomes

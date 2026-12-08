@@ -1,5 +1,7 @@
 """Translate Tinker SDK protobuf requests and results, including compressed requests."""
 
+import math
+
 import numpy as np
 
 from miles.tinker.core.types import UserInputError
@@ -97,13 +99,28 @@ def encode_forward_backward_output(result: dict) -> bytes:
     message.loss_fn_output_type = "ArrayRecord"
     outputs = result["outputs"]
     message.metrics["loss:sum"] = float(sum(output["loss"] for output in outputs))
+    has_logit_tokens = bool(outputs) and all("logit_tokens" in output for output in outputs)
+    total_logit_tokens = sum(int(output["logit_tokens"]) for output in outputs) if has_logit_tokens else None
+    if has_logit_tokens and total_logit_tokens and all("z_loss_sum" in output for output in outputs):
+        z_loss_mean = float(sum(float(output["z_loss_sum"]) for output in outputs) / total_logit_tokens)
+        if math.isfinite(z_loss_mean):
+            message.metrics["z_loss:mean"] = z_loss_mean
+    if outputs and all("logit_max_abs" in output for output in outputs):
+        if total_logit_tokens is None or total_logit_tokens > 0:
+            max_abs = float(max(float(output["logit_max_abs"]) for output in outputs))
+            if math.isfinite(max_abs):
+                message.metrics["logit_max_abs:max"] = max_abs
+
+    fields = [
+        ("loss:sum", [np.asarray([output["loss"]], dtype=np.float32) for output in outputs]),
+        ("logprobs", [np.asarray(output["logprobs"], dtype=np.float32) for output in outputs]),
+    ]
+    if outputs and all("entropy" in output for output in outputs):
+        fields.append(("entropy", [np.asarray(output["entropy"], dtype=np.float32) for output in outputs]))
 
     record = message.loss_fn_outputs.add()
     record.num_datums = len(outputs)
-    for field, arrays in (
-        ("loss:sum", [np.asarray([output["loss"]], dtype=np.float32) for output in outputs]),
-        ("logprobs", [np.asarray(output["logprobs"], dtype=np.float32) for output in outputs]),
-    ):
+    for field, arrays in fields:
         batched = record.fields[field]
         batched.dtype = public_pb.DTYPE_FLOAT32
         offsets = np.zeros(len(arrays) + 1, dtype=np.int64)
