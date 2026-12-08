@@ -75,6 +75,7 @@ def configure_tinker_args(args):
     args.use_dynamic_global_batch_size = True
     args.delay_split_train_data_by_dp = True
     if _tinker_deterministic(args):
+        args.tinker_gateway_deterministic = True
         args.deterministic_mode = True
         args.sglang_enable_deterministic_inference = True
         args.sglang_disable_radix_cache = True

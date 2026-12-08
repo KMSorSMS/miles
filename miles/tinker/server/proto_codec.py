@@ -110,6 +110,18 @@ def encode_forward_backward_output(result: dict) -> bytes:
             max_abs = float(max(float(output["logit_max_abs"]) for output in outputs))
             if math.isfinite(max_abs):
                 message.metrics["logit_max_abs:max"] = max_abs
+    if outputs and all("mis_seq_active" in output and "mis_seq_masked" in output for output in outputs):
+        total_seq_active = sum(float(output["mis_seq_active"]) for output in outputs)
+        if total_seq_active > 0.0:
+            message.metrics["mis_seq_masked_frac:mean"] = float(
+                sum(float(output["mis_seq_masked"]) for output in outputs) / total_seq_active
+            )
+    if outputs and all("mis_token_active" in output and "mis_token_masked" in output for output in outputs):
+        total_tok_active = sum(float(output["mis_token_active"]) for output in outputs)
+        if total_tok_active > 0.0:
+            message.metrics["mis_token_masked_frac:mean"] = float(
+                sum(float(output["mis_token_masked"]) for output in outputs) / total_tok_active
+            )
 
     fields = [
         ("loss:sum", [np.asarray([output["loss"]], dtype=np.float32) for output in outputs]),
