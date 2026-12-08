@@ -16,7 +16,7 @@ from miles.tinker.arguments import configure_tinker_args, validate_tinker_args
 from miles.tinker.core.full_ft_backend import FullFTGatewayBackend
 from miles.tinker.core.service import TinkerService
 from miles.tinker.core.types import GatewayConfig
-from miles.tinker.runtime import MilesBackend, MilesFullFTRuntime, take_checkpoint_root
+from miles.tinker.runtime import MilesBackend, MilesFullFTRuntime, take_checkpoint_root, write_tinker_audit_report
 from miles.tinker.server.app import build_app
 from miles.tinker.server.encoding import assert_installed_sdk_version
 from miles.utils.args.trainer_utils import compute_trainer_ckpt_load_config
@@ -98,16 +98,40 @@ async def serve(args, *, disposer: Disposer):
         if isinstance(args, (Namespace, SimpleNamespace))
         else bool(args.tinker_deterministic)
     )
+    gateway_deterministic = deterministic or (
+        bool(vars(args).get("tinker_gateway_deterministic", False))
+        if isinstance(args, (Namespace, SimpleNamespace))
+        else bool(args.tinker_gateway_deterministic)
+    )
+    save_audit_report = (
+        bool(vars(args).get("tinker_save_audit_report", False))
+        if isinstance(args, (Namespace, SimpleNamespace))
+        else bool(args.tinker_save_audit_report)
+    )
     default_lora_seed = (
         vars(args).get("seed", args.raw_megatron.base_args.get("seed"))
         if isinstance(args, (Namespace, SimpleNamespace))
         else args.seed
     )
+    base_model_name = args.tinker_base_model or args.hf_checkpoint
+    base_fp = base_model_fingerprint(hf_config.to_dict())
+    if save_audit_report:
+        try:
+            audit_path = write_tinker_audit_report(
+                args,
+                checkpoint_root=args.tinker_checkpoint_root,
+                dp_size=dp_size,
+                base_model=base_model_name,
+                base_model_fingerprint_value=base_fp,
+            )
+            logger.info("Wrote Tinker server audit report to %s", audit_path)
+        except Exception:
+            logger.warning("Failed to write Tinker server audit report", exc_info=True)
 
     if mode == "lora":
         lora_layout = get_hf_lora_targets(full_hf_config.to_dict())
         config = GatewayConfig(
-            base_model=args.tinker_base_model or args.hf_checkpoint,
+            base_model=base_model_name,
             n_slots=args.multi_lora_n_adapters,
             checkpoint_root=args.tinker_checkpoint_root,
             public_url=args.tinker_public_url,
@@ -119,18 +143,18 @@ async def serve(args, *, disposer: Disposer):
             lora_alpha=args.lora_alpha,
             lora_type=args.lora_type,
             experts_shared_outer_loras=args.experts_shared_outer_loras,
-            base_model_fingerprint=base_model_fingerprint(hf_config.to_dict()),
+            base_model_fingerprint=base_fp,
             max_lora_rank=args.lora_rank,
             trains_attn="attn" in args.tinker_lora_groups,
             trains_mlp="mlp" in args.tinker_lora_groups,
             trains_unembed="unembed" in args.tinker_lora_groups,
-            deterministic=deterministic,
+            deterministic=gateway_deterministic,
             default_lora_seed=default_lora_seed,
         )
         service = TinkerService(MilesBackend(trainer, router_url, lora_layout, dp_size=dp_size), config)
     else:
         config = GatewayConfig(
-            base_model=args.tinker_base_model or args.hf_checkpoint,
+            base_model=base_model_name,
             n_slots=1,
             checkpoint_root=args.tinker_checkpoint_root,
             public_url=args.tinker_public_url,
@@ -140,12 +164,12 @@ async def serve(args, *, disposer: Disposer):
             sampler_drain_timeout_s=args.tinker_sampler_drain_timeout_s,
             max_tokens_per_datum=max_tokens_per_datum,
             max_tokens_per_sample=max_tokens_per_sample,
-            base_model_fingerprint=base_model_fingerprint(hf_config.to_dict()),
+            base_model_fingerprint=base_fp,
             max_lora_rank=0,
             trains_attn=True,
             trains_mlp=True,
             trains_unembed=True,
-            deterministic=deterministic,
+            deterministic=gateway_deterministic,
             default_lora_seed=default_lora_seed,
         )
         runtime = MilesFullFTRuntime(

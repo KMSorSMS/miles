@@ -5,8 +5,11 @@ import json
 import os
 import secrets
 import shutil
+from argparse import Namespace
 from dataclasses import asdict
+from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Literal, TextIO
 
 import httpx
@@ -93,8 +96,86 @@ def _unpack_train_outputs(worker_results: list, num_datums: int) -> list[dict] |
                     item["logit_tokens"] = int(datum_output["logit_tokens"])
                 if "logit_max_abs" in datum_output:
                     item["logit_max_abs"] = float(datum_output["logit_max_abs"])
+                for mis_key in ("mis_seq_active", "mis_seq_masked", "mis_token_active", "mis_token_masked"):
+                    if mis_key in datum_output:
+                        item[mis_key] = float(datum_output[mis_key])
                 by_index[index] = item
     return [by_index[index] for index in range(num_datums)]
+
+
+SERVER_FINGERPRINT_FILENAME = "server_fingerprint.json"
+
+
+def write_tinker_audit_report(
+    args,
+    *,
+    checkpoint_root: str,
+    dp_size: int,
+    base_model: str | None = None,
+    base_model_fingerprint_value: str | None = None,
+) -> Path:
+    """Write a redacted ``server_fingerprint.json`` to ``checkpoint_root`` using Miles ``env_report``.
+
+    Opt-in via ``--tinker-save-audit-report`` (independent of ``--tinker-deterministic``).
+    Captures git SHAs / dirty diff hashes, installed package versions, redacted environment
+    variables, parallelism topology, and determinism flags atomically at server startup.
+    """
+    from miles.utils.env_report.collector import collect_env_report, collect_env_report_snapshot
+
+    snapshot = collect_env_report_snapshot(args)
+    report = collect_env_report(snapshot=snapshot)
+
+    is_ns = isinstance(args, (Namespace, SimpleNamespace))
+    megatron_base = (
+        (vars(args).get("raw_megatron").base_args if vars(args).get("raw_megatron") is not None else vars(args))
+        if is_ns
+        else args.raw_megatron.base_args
+    )
+    sglang_cfg = vars(args).get("sglang") if is_ns else args.sglang
+    tinker_summary = {
+        "training_mode": vars(args).get("tinker_training_mode", "lora") if is_ns else args.tinker_training_mode,
+        "base_model": base_model,
+        "base_model_fingerprint": base_model_fingerprint_value,
+        "seed": vars(args).get("seed", megatron_base.get("seed")) if is_ns else args.seed,
+        "tinker_deterministic": bool(vars(args).get("tinker_deterministic", False))
+        if is_ns
+        else bool(args.tinker_deterministic),
+        "tinker_gateway_deterministic": bool(vars(args).get("tinker_gateway_deterministic", False))
+        if is_ns
+        else bool(args.tinker_gateway_deterministic),
+        "deterministic_mode": bool(megatron_base.get("deterministic_mode", False)),
+        "sglang_enable_deterministic_inference": bool(
+            sglang_cfg.common_value("enable_deterministic_inference") if sglang_cfg is not None else False
+        ),
+        "debug_deterministic_collective": bool(
+            vars(args).get("debug_deterministic_collective", False)
+            if is_ns
+            else args.debug_deterministic_collective
+        ),
+        "topology": {
+            "dp_size": int(dp_size),
+            "tp_size": int(megatron_base.get("tensor_model_parallel_size", 1)),
+            "pp_size": int(megatron_base.get("pipeline_model_parallel_size", 1)),
+            "cp_size": int(megatron_base.get("context_parallel_size", 1)),
+            "sglang_tp_size": int(
+                vars(args).get("rollout_num_gpus_per_engine", 1) if is_ns else args.rollout_num_gpus_per_engine
+            ),
+        },
+    }
+
+    payload = {
+        "schema_version": 1,
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "tinker": tinker_summary,
+        "env_report": report.model_dump(mode="json"),
+    }
+    root = Path(checkpoint_root)
+    root.mkdir(parents=True, exist_ok=True)
+    out_path = root / SERVER_FINGERPRINT_FILENAME
+    tmp_path = root / f".{SERVER_FINGERPRINT_FILENAME}.{os.getpid()}.tmp"
+    tmp_path.write_text(json.dumps(payload, indent=2, sort_keys=True, default=str) + "\n", encoding="utf-8")
+    os.replace(tmp_path, out_path)
+    return out_path
 
 
 def commit_adapter(root: str, name: str, written: UncommittedAdapterDir, overwrite: bool) -> None:

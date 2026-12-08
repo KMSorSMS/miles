@@ -45,6 +45,57 @@ def validate_full_ft_model_config(lora_config: dict | None) -> None:
             raise UserInputError(f"lora_config.{field}=False is not supported in full_ft mode")
 
 
+def _validate_loss_fn_config(loss_fn: str, loss_fn_config: dict) -> None:
+    """Validate numeric loss_fn_config fields including optional MIS/TIS guardrails."""
+    rl_losses = ("importance_sampling", "ppo", "cispo", "dro")
+    mis_keys = ("mis_seq_low", "mis_seq_high", "mis_veto_ratio", "mis_token_low", "mis_token_high")
+    tis_keys = ("tis_clip_low", "tis_clip_high")
+
+    if loss_fn not in rl_losses:
+        bad = [k for k in (*mis_keys, *tis_keys) if k in loss_fn_config]
+        if bad:
+            raise UserInputError(f"loss_fn {loss_fn!r} does not support MIS/TIS config keys {bad}")
+    elif loss_fn != "importance_sampling":
+        bad_tis = [k for k in tis_keys if k in loss_fn_config]
+        if bad_tis:
+            raise UserInputError(
+                f"loss_fn {loss_fn!r} does not support TIS keys {bad_tis}; use importance_sampling or clip_*_threshold"
+            )
+
+    base_keys = {
+        "ppo": ("clip_low_threshold", "clip_high_threshold"),
+        "cispo": ("clip_low_threshold", "clip_high_threshold"),
+        "dro": ("beta",),
+    }.get(loss_fn, ())
+    for key in (*base_keys, *mis_keys, *tis_keys):
+        if key in loss_fn_config:
+            value = loss_fn_config[key]
+            if type(value) not in (int, float) or not math.isfinite(value):
+                raise UserInputError(f"loss_fn_config[{key!r}] must be a finite number")
+
+    for key in ("mis_seq_low", "mis_seq_high", "mis_token_high", "tis_clip_high"):
+        if key in loss_fn_config and loss_fn_config[key] <= 0:
+            raise UserInputError(f"loss_fn_config[{key!r}] must be > 0, got {loss_fn_config[key]!r}")
+    for key in ("mis_token_low", "tis_clip_low"):
+        if key in loss_fn_config and loss_fn_config[key] < 0:
+            raise UserInputError(f"loss_fn_config[{key!r}] must be >= 0, got {loss_fn_config[key]!r}")
+    if "mis_veto_ratio" in loss_fn_config and loss_fn_config["mis_veto_ratio"] <= 1.0:
+        raise UserInputError(
+            f"loss_fn_config['mis_veto_ratio'] must be > 1.0, got {loss_fn_config['mis_veto_ratio']!r}"
+        )
+    for low_key, high_key in (
+        ("mis_seq_low", "mis_seq_high"),
+        ("mis_token_low", "mis_token_high"),
+        ("tis_clip_low", "tis_clip_high"),
+    ):
+        if low_key in loss_fn_config and high_key in loss_fn_config:
+            if loss_fn_config[low_key] > loss_fn_config[high_key]:
+                raise UserInputError(
+                    f"loss_fn_config[{low_key!r}] ({loss_fn_config[low_key]}) "
+                    f"must be <= loss_fn_config[{high_key!r}] ({loss_fn_config[high_key]})"
+                )
+
+
 def validate_batch_payload(op: CommandOp, payload: dict, config: GatewayConfig) -> None:
     if not op.is_batch():
         return
@@ -60,16 +111,7 @@ def validate_batch_payload(op: CommandOp, payload: dict, config: GatewayConfig) 
     if loss_fn_config is not None:
         if not isinstance(loss_fn_config, dict):
             raise UserInputError("loss_fn_config must be an object")
-        config_keys = {
-            "ppo": ("clip_low_threshold", "clip_high_threshold"),
-            "cispo": ("clip_low_threshold", "clip_high_threshold"),
-            "dro": ("beta",),
-        }.get(payload["loss_fn"], ())
-        for key in config_keys:
-            if key in loss_fn_config:
-                value = loss_fn_config[key]
-                if type(value) not in (int, float) or not math.isfinite(value):
-                    raise UserInputError(f"loss_fn_config[{key!r}] must be a finite number")
+        _validate_loss_fn_config(payload["loss_fn"], loss_fn_config)
     total_tokens = 0
     for index, datum in enumerate(datums):
         validate_token_ids(datum["tokens"], config.vocab_size, f"datum {index}: model_input")
