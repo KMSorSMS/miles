@@ -303,3 +303,101 @@ class TestIndependentModularDeterminismAndAudit:
             "sglang_tp_size": 2,
         }
         assert "env_report" in data and "key_versions" in data["env_report"]
+
+
+class TestExtremeOutlierAutogradSafety:
+    @pytest.mark.parametrize(
+        ("loss_fn_name", "cfg"),
+        [
+            ("importance_sampling", {"mis_veto_ratio": 100.0}),
+            ("importance_sampling", {"mis_seq_low": 0.5, "mis_seq_high": 2.0}),
+            ("importance_sampling", {"mis_token_low": 0.5, "mis_token_high": 2.0}),
+            ("importance_sampling", {"tis_clip_low": 0.0, "tis_clip_high": 2.0}),
+            ("ppo", {"mis_veto_ratio": 100.0}),
+            ("ppo", {"clip_low_threshold": 0.8, "clip_high_threshold": 1.2}),
+            ("cispo", {"mis_veto_ratio": 100.0}),
+            ("dro", {"beta": 0.05, "mis_veto_ratio": 100.0}),
+        ],
+    )
+    def test_exp_overflow_outlier_never_produces_nan_loss_or_grad(
+        self, monkeypatch, loss_fn_name: str, cfg: dict
+    ) -> None:
+        _set_single_rank_parallel(monkeypatch)
+        # Token 1 has delta = -0.1 - (-100.0) = +99.9 -> exp(99.9) == +inf in float32.
+        t_lps = [
+            torch.tensor([-1.0, -0.1, -1.0], dtype=torch.float32, requires_grad=True),
+            torch.tensor([-1.0, -1.0, -1.0], dtype=torch.float32, requires_grad=True),
+        ]
+        monkeypatch.setattr(tinker_losses, "_target_logprobs_and_entropy", lambda args, batch, logits: (t_lps, None))
+        args, batch, _ = _make_rl_batch(
+            rollout_log_probs=[[-1.0, -100.0, -1.0], [-1.0, -1.0, -1.0]],
+            advantages=[[0.0, 1.0, 1.0], [0.0, -1.0, -1.0]],
+            loss_fn_config=cfg,
+        )
+        loss_fn = tinker_losses.TINKER_LOSS_FUNCTIONS[loss_fn_name]
+        loss, _ = loss_fn(args, batch, torch.zeros(1, 1, 1), lambda x: x.sum())
+        assert math.isfinite(float(loss.item()))
+        loss.backward()
+        for t in t_lps:
+            assert t.grad is not None and bool(torch.isfinite(t.grad).all().item())
+
+    def test_100_percent_masked_batch_emits_exact_zero_loss_and_grad(self, monkeypatch) -> None:
+        _set_single_rank_parallel(monkeypatch)
+        t_lps = [torch.tensor([-0.1, -0.1], dtype=torch.float32, requires_grad=True)]
+        monkeypatch.setattr(tinker_losses, "_target_logprobs_and_entropy", lambda args, batch, logits: (t_lps, None))
+        args, batch, _ = _make_rl_batch(
+            rollout_log_probs=[[-100.0, -100.0]],
+            advantages=[[1.0, 1.0]],
+            loss_fn_config={"mis_veto_ratio": 10.0},
+        )
+        loss, out = tinker_losses.importance_sampling_loss_function(args, batch, torch.zeros(1, 1, 1), lambda x: x.sum())
+        assert float(loss.item()) == 0.0
+        loss.backward()
+        assert t_lps[0].grad is not None and torch.equal(t_lps[0].grad, torch.zeros_like(t_lps[0]))
+        assert out["per_datum"][0]["mis_seq_masked"] == 1.0
+
+    def test_log_space_ppo_and_tis_match_naive_forward_and_backward(self, monkeypatch) -> None:
+        _set_single_rank_parallel(monkeypatch)
+        # Covers all 4 PPO quadrants: (adv>0, adv<0) x (ratio<0.8, in-bounds, ratio>1.2)
+        base_t = torch.tensor([-1.5, -1.0, -0.5, -1.5, -1.0, -0.5], dtype=torch.float32)
+        samp = torch.tensor([-1.0, -1.0, -1.0, -1.0, -1.0, -1.0], dtype=torch.float32)
+        adv = torch.tensor([1.0, 1.0, 1.0, -1.0, -1.0, -1.0], dtype=torch.float32)
+
+        # PPO check
+        t_new = base_t.clone().requires_grad_(True)
+        monkeypatch.setattr(tinker_losses, "_target_logprobs_and_entropy", lambda args, batch, logits: ([t_new], None))
+        args, batch, _ = _make_rl_batch(
+            rollout_log_probs=[samp.tolist()],
+            advantages=[adv.tolist()],
+            loss_fn_config={"clip_low_threshold": 0.8, "clip_high_threshold": 1.2},
+        )
+        loss_new, _ = tinker_losses.ppo_loss_function(args, batch, torch.zeros(1, 1, 1), lambda x: x.sum())
+        loss_new.backward()
+
+        t_ref = base_t.clone().requires_grad_(True)
+        r_ref = torch.exp(t_ref - samp)
+        loss_ref = -torch.minimum(r_ref * adv, torch.clamp(r_ref, 0.8, 1.2) * adv).sum()
+        loss_ref.backward()
+        assert torch.allclose(loss_new, loss_ref, atol=1e-6)
+        assert t_new.grad is not None and t_ref.grad is not None
+        assert torch.allclose(t_new.grad, t_ref.grad, atol=1e-6)
+
+        # TIS check
+        t_tis = base_t.clone().requires_grad_(True)
+        monkeypatch.setattr(tinker_losses, "_target_logprobs_and_entropy", lambda args, batch, logits: ([t_tis], None))
+        args, batch, _ = _make_rl_batch(
+            rollout_log_probs=[samp.tolist()],
+            advantages=[adv.tolist()],
+            loss_fn_config={"tis_clip_low": 0.7, "tis_clip_high": 1.3},
+        )
+        loss_tis, _ = tinker_losses.importance_sampling_loss_function(
+            args, batch, torch.zeros(1, 1, 1), lambda x: x.sum()
+        )
+        loss_tis.backward()
+
+        t_tis_ref = base_t.clone().requires_grad_(True)
+        loss_tis_ref = -(torch.clamp(torch.exp(t_tis_ref - samp), 0.7, 1.3) * adv).sum()
+        loss_tis_ref.backward()
+        assert torch.allclose(loss_tis, loss_tis_ref, atol=1e-6)
+        assert t_tis.grad is not None and t_tis_ref.grad is not None
+        assert torch.allclose(t_tis.grad, t_tis_ref.grad, atol=1e-6)
