@@ -20,11 +20,16 @@ from miles.backends.megatron_utils.model import (
     run_forward_backward_pass,
     setup_train_iteration_config,
 )
+from miles.backends.megatron_utils.optim_diagnostics import (
+    all_leaf_optimizers,
+    clip_metrics,
+    compute_adam_state_diagnostics,
+    compute_optimizer_param_norm,
+    next_diagnostic_step,
+)
 from miles.backends.megatron_utils.optimizer_utils import non_stub_optimizers
 from miles.backends.training_utils.data.rollout import get_data_iterator
-from miles.backends.training_utils.metrics.log_utils import aggregate_train_losses
 from miles.backends.training_utils.model_companion import ModelCompanionWeightVersionUtils
-from miles.backends.training_utils.parallel import get_parallel_state
 from miles.utils.args.runtime import TrainerConfig
 from miles.utils.dumper_utils import DumperMegatronUtil, DumperPhase
 from miles.utils.types import RolloutBatch
@@ -101,8 +106,6 @@ def run_tinker_forward_backward(
     per_datum_outputs = [output for microbatch in losses_reduced for output in microbatch["per_datum"]]
     dumper_phase_util.finalize(model)
 
-    if get_parallel_state().is_pp_last_stage:
-        return {"metrics": aggregate_train_losses(losses_reduced, None), "per_datum": per_datum_outputs}
     return {"metrics": {}, "per_datum": per_datum_outputs}
 
 
@@ -136,7 +139,8 @@ def full_ft_optim_step(
     """Finalize deferred Full-FT grads, apply dynamic AdamParams, clip, and step.
 
     Returns ``(stepped, metrics)`` where ``metrics`` contains JSON-safe floats:
-    ``{"grad_norm": float}`` when stepped or ``{"skipped_nonfinite": 1.0}`` when skipped.
+    ``grad_norm`` plus clipping/parameter/Adam diagnostics when stepped, or
+    ``{"skipped_nonfinite": 1.0}`` when skipped.
     """
     if has_accumulated_grads:
         finalize_model_grads_with_empty_cache(model)
@@ -154,8 +158,9 @@ def full_ft_optim_step(
         _zero_grads(model, optimizer, disable_optimizer=False)
         return False, {"skipped_nonfinite": 1.0}
 
+    sub_opts = list(non_stub_optimizers(optimizer))
     if grad_clip_norm > 0.0:
-        for sub_opt in non_stub_optimizers(optimizer):
+        for sub_opt in sub_opts:
             parameters = sub_opt.get_parameters()
             if not parameters:
                 continue
@@ -179,6 +184,23 @@ def full_ft_optim_step(
         for model_chunk in model:
             model_chunk.start_param_sync(force_sync=True)
 
+    # Include stub sub-optimizers for collectives so every rank in a ChainedOptimizer
+    # enters the exact same sequence of grad_stats_parallel_group all_reduces.
+    diag_sub_opts = (
+        list(all_leaf_optimizers(optimizer))
+        if hasattr(
+            optimizer, "chained_optimizers"
+        )  # config-access-exempt: optimizer wrappers differ in chained_optimizers support
+        else sub_opts
+    )
+    metrics = clip_metrics(grad_norm_val, grad_clip_norm)
+    param_norm = compute_optimizer_param_norm(diag_sub_opts)
+    if param_norm is not None:
+        metrics["param_norm"] = param_norm
+    step = next_diagnostic_step(optimizer)
+    if step == 1 or step % 25 == 0:
+        metrics.update(compute_adam_state_diagnostics(diag_sub_opts, metrics["post_clip_grad_norm"]))
+
     ModelCompanionWeightVersionUtils.bump_weight_version(model)
     _zero_grads(model, optimizer, disable_optimizer=False)
-    return True, {"grad_norm": grad_norm_val}
+    return True, metrics

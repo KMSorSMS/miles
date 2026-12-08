@@ -80,10 +80,20 @@ def _unpack_train_outputs(worker_results: list, num_datums: int) -> list[dict] |
         for datum_output in worker_result["per_datum"]:
             index = int(datum_output["sample_index"])
             if index not in by_index:
-                by_index[index] = {
+                item = {
                     "loss": float(datum_output["loss"]),
                     "logprobs": datum_output["logprobs"].tolist(),
                 }
+                if "entropy" in datum_output:
+                    entropy = datum_output["entropy"]
+                    item["entropy"] = list(entropy) if isinstance(entropy, (list, tuple)) else entropy.tolist()
+                if "z_loss_sum" in datum_output:
+                    item["z_loss_sum"] = float(datum_output["z_loss_sum"])
+                if "logit_tokens" in datum_output:
+                    item["logit_tokens"] = int(datum_output["logit_tokens"])
+                if "logit_max_abs" in datum_output:
+                    item["logit_max_abs"] = float(datum_output["logit_max_abs"])
+                by_index[index] = item
     return [by_index[index] for index in range(num_datums)]
 
 
