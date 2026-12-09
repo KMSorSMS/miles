@@ -693,6 +693,11 @@ def test_adam_state_diagnostics_analytical_and_immutable() -> None:
     expected_u = g / (g.abs() + 1e-2)
     expected_rms = float(torch.sqrt(expected_u.square().mean()).item())
     assert diag["adam_rms_update"] == pytest.approx(expected_rms, rel=1e-5)
+    expected_delta = 1e-3 * (expected_u + 0.01 * p.detach())
+    expected_update_norm = float(torch.linalg.vector_norm(expected_delta).item())
+    expected_param_norm = float(torch.linalg.vector_norm(p.detach()).item())
+    assert diag["update_norm"] == pytest.approx(expected_update_norm, rel=1e-4)
+    assert diag["update_to_weight_ratio"] == pytest.approx(expected_update_norm / expected_param_norm, rel=1e-4)
 
     # Non-Adam optimizer (SGD) returns {} cleanly
     sgd = torch.optim.SGD([p], lr=1e-3)
@@ -795,7 +800,9 @@ def test_full_ft_optim_step_diagnostics_cadence_and_nonfinite_skip(monkeypatch: 
     assert m1["grad_clipped"] == 1.0
     assert m1["grad_clip_ratio"] == pytest.approx(0.5)
     assert m1["param_norm"] == pytest.approx(float(torch.linalg.vector_norm(param.detach()).item()))
-    assert {"adam_g2v_ratio", "adam_rms_update", "adam_eps_dom_frac"} <= set(m1)
+    assert {"adam_g2v_ratio", "adam_rms_update", "adam_eps_dom_frac", "update_norm", "update_to_weight_ratio"} <= set(
+        m1
+    )
 
     # Step 2: skips periodic Adam state diagnostics
     stepped, m2 = tinker_model.full_ft_optim_step(args, [], optimizer, adam_params, has_accumulated_grads=False)
@@ -803,12 +810,14 @@ def test_full_ft_optim_step_diagnostics_cadence_and_nonfinite_skip(monkeypatch: 
     assert "param_norm" in m2
     assert "adam_g2v_ratio" not in m2
 
-    # Advance to step 25: Adam state diagnostics fire again
-    for _ in range(22):
+    # Advance to step 10: Adam state diagnostics fire again
+    for _ in range(7):
         tinker_model.full_ft_optim_step(args, [], optimizer, adam_params, has_accumulated_grads=False)
-    stepped, m25 = tinker_model.full_ft_optim_step(args, [], optimizer, adam_params, has_accumulated_grads=False)
+    stepped, m10 = tinker_model.full_ft_optim_step(args, [], optimizer, adam_params, has_accumulated_grads=False)
     assert stepped is True
-    assert {"adam_g2v_ratio", "adam_rms_update", "adam_eps_dom_frac"} <= set(m25)
+    assert {"adam_g2v_ratio", "adam_rms_update", "adam_eps_dom_frac", "update_norm", "update_to_weight_ratio"} <= set(
+        m10
+    )
 
     # Non-finite grad preserves exact {"skipped_nonfinite": 1.0}
     bad_opt = SimpleNamespace(

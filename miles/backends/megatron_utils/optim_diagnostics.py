@@ -232,17 +232,25 @@ def _extract_step(state: dict, group: dict) -> int:
 
 
 @torch.no_grad()
-def compute_adam_state_diagnostics(sub_optimizers: Sequence[object], grad_norm: float) -> dict[str, float]:
-    """Compute low-overhead AdamW second-moment diagnostics from local optimizer shards.
+def compute_adam_state_diagnostics(
+    sub_optimizers: Sequence[object],
+    grad_norm: float,
+    param_norm: float | None = None,
+) -> dict[str, float]:
+    """Compute low-overhead AdamW second-moment and update-ratio diagnostics.
 
     Returns ``adam_g2v_ratio`` (``||g_t|| / ||sqrt(v_hat)||``), ``adam_rms_update``
-    (``RMS(m_hat / (sqrt(v_hat) + eps))``), and ``adam_eps_dom_frac`` (fraction of
-    elements with ``sqrt(v_hat) < eps``). Returns ``{}`` when no Adam moments exist.
+    (``RMS(m_hat / (sqrt(v_hat) + eps))``), ``adam_eps_dom_frac`` (fraction of
+    elements with ``sqrt(v_hat) < eps``), ``update_norm`` (``||Δθ||_2``), and
+    ``update_to_weight_ratio`` (``||Δθ||_2 / ||θ||_2``). Returns ``{}`` when no
+    Adam moments exist.
     """
     total_v_hat_sum = 0.0
     total_u_sq = 0.0
     total_eps_dom = 0.0
     total_numel = 0.0
+    total_delta_sq = 0.0
+    total_param_sq = 0.0
     dist_active = dist.is_available() and dist.is_initialized()
 
     for sub_opt in sub_optimizers:
@@ -251,6 +259,8 @@ def compute_adam_state_diagnostics(sub_optimizers: Sequence[object], grad_norm: 
         local_u_sq = 0.0
         local_eps_dom = 0.0
         local_numel = 0.0
+        local_delta_sq = 0.0
+        local_param_sq = 0.0
         sample_tensors: list[torch.Tensor] = []
 
         is_stub = bool(
@@ -280,6 +290,8 @@ def compute_adam_state_diagnostics(sub_optimizers: Sequence[object], grad_norm: 
                 beta1 = float(betas[0])
                 beta2 = float(betas[1])
                 eps = float(eps_raw)
+                lr = float(pgroup.get("lr", 0.0) or 0.0)
+                wd = float(pgroup.get("weight_decay", 0.0) or 0.0)
 
                 for param in params:
                     st = state_dict.get(param)
@@ -304,6 +316,11 @@ def compute_adam_state_diagnostics(sub_optimizers: Sequence[object], grad_norm: 
 
                     flat_m = exp_avg.detach().reshape(-1)
                     flat_v = exp_avg_sq.detach().reshape(-1)
+                    flat_p = (
+                        param.detach().reshape(-1)
+                        if isinstance(param, torch.Tensor) and param.numel() == flat_m.numel()
+                        else None
+                    )
                     n_elems = flat_m.numel()
                     for start in range(0, n_elems, _ADAM_STATE_CHUNK_ELEMS):
                         end = min(start + _ADAM_STATE_CHUNK_ELEMS, n_elems)
@@ -320,20 +337,37 @@ def compute_adam_state_diagnostics(sub_optimizers: Sequence[object], grad_norm: 
                         local_eps_dom += float((sqrt_v < eps).sum(dtype=torch.float64).item())
                         local_numel += float(end - start)
 
+                        if flat_p is not None:
+                            p_chunk = flat_p[start:end].to(torch.float32)
+                            local_param_sq += float(p_chunk.square().sum(dtype=torch.float64).item())
+                            step_delta = lr * (update + wd * p_chunk) if wd != 0.0 else lr * update
+                        else:
+                            step_delta = lr * update
+                        local_delta_sq += float(step_delta.square().sum(dtype=torch.float64).item())
+
         if dist_active:
             dev = _collective_device(sample_tensors, group)
             stats = torch.tensor(
-                [local_v_hat_sum, local_u_sq, local_eps_dom, local_numel],
+                [local_v_hat_sum, local_u_sq, local_eps_dom, local_numel, local_delta_sq, local_param_sq],
                 dtype=torch.float64,
                 device=dev,
             )
             dist.all_reduce(stats, op=dist.ReduceOp.SUM, group=group)
-            local_v_hat_sum, local_u_sq, local_eps_dom, local_numel = (float(x) for x in stats.tolist())
+            (
+                local_v_hat_sum,
+                local_u_sq,
+                local_eps_dom,
+                local_numel,
+                local_delta_sq,
+                local_param_sq,
+            ) = (float(x) for x in stats.tolist())
 
         total_v_hat_sum += local_v_hat_sum
         total_u_sq += local_u_sq
         total_eps_dom += local_eps_dom
         total_numel += local_numel
+        total_delta_sq += local_delta_sq
+        total_param_sq += local_param_sq
 
     if total_numel <= 0.0:
         return {}
@@ -341,6 +375,12 @@ def compute_adam_state_diagnostics(sub_optimizers: Sequence[object], grad_norm: 
     g2v_ratio = float(grad_norm) / (math.sqrt(max(total_v_hat_sum, 0.0)) + 1e-12)
     rms_update = math.sqrt(max(total_u_sq, 0.0) / total_numel)
     eps_dom_frac = total_eps_dom / total_numel
+    update_norm = math.sqrt(max(total_delta_sq, 0.0))
+    denom_param_norm = (
+        float(param_norm)
+        if param_norm is not None and math.isfinite(param_norm) and param_norm > 0.0
+        else math.sqrt(max(total_param_sq, 0.0))
+    )
     result: dict[str, float] = {}
     if math.isfinite(g2v_ratio):
         result["adam_g2v_ratio"] = float(g2v_ratio)
@@ -348,6 +388,12 @@ def compute_adam_state_diagnostics(sub_optimizers: Sequence[object], grad_norm: 
         result["adam_rms_update"] = float(rms_update)
     if math.isfinite(eps_dom_frac):
         result["adam_eps_dom_frac"] = float(eps_dom_frac)
+    if math.isfinite(update_norm):
+        result["update_norm"] = float(update_norm)
+        if denom_param_norm > 0.0:
+            ratio = update_norm / (denom_param_norm + 1e-12)
+            if math.isfinite(ratio):
+                result["update_to_weight_ratio"] = float(ratio)
     return result
 
 

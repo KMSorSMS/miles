@@ -198,8 +198,14 @@ def full_ft_optim_step(
     if param_norm is not None:
         metrics["param_norm"] = param_norm
     step = next_diagnostic_step(optimizer)
-    if step == 1 or step % 25 == 0:
-        metrics.update(compute_adam_state_diagnostics(diag_sub_opts, metrics["post_clip_grad_norm"]))
+    if step == 1 or step % 10 == 0:
+        metrics.update(
+            compute_adam_state_diagnostics(
+                diag_sub_opts,
+                metrics["post_clip_grad_norm"],
+                param_norm=param_norm,
+            )
+        )
 
     ModelCompanionWeightVersionUtils.bump_weight_version(model)
     _zero_grads(model, optimizer, disable_optimizer=False)
