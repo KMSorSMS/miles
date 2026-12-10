@@ -85,6 +85,8 @@ class GatewayConfig:
     batch_token_budget: int = 262_144  # packing bound per BatchUnit
     deterministic: bool = False
     default_lora_seed: int | None = None
+    # Sanitized snapshot of serve_tinker.py startup configuration, hardware, and versions.
+    server_config: dict | None = None
 
 
 @dataclass

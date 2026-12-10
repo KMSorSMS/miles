@@ -126,6 +126,11 @@ def build_app(service: TinkerService) -> FastAPI:
         }
         return {"supported_models": [model]}
 
+    @app.post("/api/v1/server_config")
+    @app.get("/api/v1/server_config")
+    async def get_server_config():
+        return service.server_config()
+
     @app.post("/api/v1/create_model")
     async def create_model(request: Request):
         payload = await request.json()
