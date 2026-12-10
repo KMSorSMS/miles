@@ -113,6 +113,26 @@ class TinkerService:
     def capabilities_extra(self) -> dict:
         return self._gateway_backend.capabilities_extra()
 
+    def server_config(self) -> dict:
+        if self.config.server_config is not None:
+            return dict(self.config.server_config)
+        return {
+            "schema_version": 1,
+            "tinker": {
+                "training_mode": self.config.training_mode,
+                "base_model": self.config.base_model,
+                "base_model_fingerprint": self.config.base_model_fingerprint,
+                "deterministic": self.config.deterministic,
+                "max_tokens_per_datum": self.config.max_tokens_per_datum,
+                "max_tokens_per_sample": self.config.max_tokens_per_sample,
+                "max_lora_rank": self.config.max_lora_rank,
+                "n_slots": self.config.n_slots,
+                "trains_attn": self.config.trains_attn,
+                "trains_mlp": self.config.trains_mlp,
+                "trains_unembed": self.config.trains_unembed,
+            },
+        }
+
     async def run(self) -> None:
         await self._expire_checkpoints()
         sweep_task = asyncio.create_task(self._run_lease_sweeper())

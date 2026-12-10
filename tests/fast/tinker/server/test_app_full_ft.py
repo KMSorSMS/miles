@@ -59,6 +59,109 @@ async def test_client_config_and_capabilities_for_full_ft(full_ft_client: httpx.
     caps = (await full_ft_client.get("/api/v1/get_server_capabilities")).json()
     assert caps["supported_models"][0]["training_mode"] == "full_ft"
 
+    sc_resp = await full_ft_client.get("/api/v1/server_config")
+    assert sc_resp.status_code == 200
+    sc = sc_resp.json()
+    assert sc["schema_version"] == 1
+    assert sc["tinker"]["training_mode"] == "full_ft"
+    assert sc["tinker"]["base_model"] == "Qwen/Qwen3.8-27B"
+
+
+async def test_server_config_endpoint_sanitizes_secrets_and_exposes_snapshot(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from miles.tinker.runtime import build_tinker_server_config
+
+    fake_args = SimpleNamespace(
+        tinker_training_mode="full_ft",
+        hf_checkpoint="/models/Qwen3-4B",
+        seed=42,
+        tinker_deterministic=True,
+        tinker_gateway_deterministic=True,
+        debug_deterministic_collective=False,
+        colocate=False,
+        offload_train=False,
+        offload_rollout=False,
+        pause_generation_mode="retract",
+        lora_rank=0,
+        lora_alpha=None,
+        lora_type="lora",
+        multi_lora_n_adapters=0,
+        num_gpus_per_node=8,
+        actor_num_nodes=1,
+        actor_num_gpus_per_node=4,
+        rollout_num_gpus=4,
+        rollout_num_gpus_per_engine=1,
+        raw_megatron=SimpleNamespace(
+            base_args={
+                "tensor_model_parallel_size": 2,
+                "pipeline_model_parallel_size": 1,
+                "context_parallel_size": 1,
+                "sequence_parallel": True,
+                "bf16": True,
+                "optimizer": "adam",
+                "lr": 2e-6,
+                "max_tokens_per_gpu": 12288,
+                "deterministic_mode": True,
+            }
+        ),
+        sglang=SimpleNamespace(
+            base_args={
+                "context_length": 6144,
+                "mem_fraction_static": 0.72,
+                "enable_deterministic_inference": True,
+                "tokenizer_path": "/models/Qwen3-4B",
+                "eos_token_id": 151645,
+                "api_key": "super-secret-token",
+                "router_url": "http://admin:topsecret@127.0.0.1:20000",
+            },
+            common_value=lambda name: True if name == "enable_deterministic_inference" else None,
+        ),
+    )
+    snapshot = build_tinker_server_config(
+        fake_args,
+        dp_size=2,
+        base_model="Qwen/Qwen3-4B",
+        base_model_fingerprint_value="abc123",
+        argv=[
+            "--tinker-training-mode",
+            "full_ft",
+            "--wandb-key",
+            "wandb-secret-value",
+            "--api-token=tok-secret",
+            "--endpoint=http://user:pw@10.0.0.1:8080/v1",
+        ],
+    )
+    assert snapshot["tinker"]["training_mode"] == "full_ft"
+    assert snapshot["tinker"]["tinker_deterministic"] is True
+    assert snapshot["topology"]["dp_size"] == 2
+    assert snapshot["topology"]["tp_size"] == 2
+    assert snapshot["topology"]["actor_num_gpus_per_node"] == 4
+    assert snapshot["megatron"]["bf16"] is True
+    assert snapshot["megatron"]["max_tokens_per_gpu"] == 12288
+    assert snapshot["sglang"]["context_length"] == 6144
+    assert snapshot["sglang"]["tokenizer_path"] == "/models/Qwen3-4B"
+    assert snapshot["sglang"]["eos_token_id"] == 151645
+    assert snapshot["sglang"]["api_key"] == "***"
+    assert snapshot["sglang"]["router_url"] == "http://***@127.0.0.1:20000"
+    assert "wandb-secret-value" not in snapshot["argv"]
+    assert "tok-secret" not in " ".join(snapshot["argv"])
+    assert "--api-token=***" in snapshot["argv"]
+    assert "--endpoint=http://***@10.0.0.1:8080/v1" in snapshot["argv"]
+    assert "hostname" in snapshot["hardware"]
+    assert "python" in snapshot["versions"]
+    assert "sha" in snapshot["git"]
+
+    service, _backend, _runtime = _make_full_ft_service(tmp_path)
+    service.config.server_config = snapshot
+    transport = httpx.ASGITransport(app=build_app(service))
+    async with httpx.AsyncClient(transport=transport, base_url="http://gateway") as http:
+        resp = await http.get("/api/v1/server_config")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["topology"]["tp_size"] == 2
+        assert body["sglang"]["api_key"] == "***"
+
 
 async def test_create_get_info_train_save_unload_and_resume_via_load_weights(full_ft_client: httpx.AsyncClient) -> None:
     session_id = (await full_ft_client.post("/api/v1/create_session", json={}, headers=_headers())).json()["session_id"]
