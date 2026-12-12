@@ -25,6 +25,7 @@ from miles.backends.megatron_utils.optim_diagnostics import (
     clip_metrics,
     compute_adam_state_diagnostics,
     compute_optimizer_param_norm,
+    compute_pre_step_adam_g2v_ratio,
     next_diagnostic_step,
 )
 from miles.backends.megatron_utils.optimizer_utils import non_stub_optimizers
@@ -177,13 +178,6 @@ def full_ft_optim_step(
                 use_decoupled_grad=use_decoupled_grad,
             )
 
-    update_successful = optimizer.step_with_ready_grads()
-    assert update_successful, "Full-FT optimizer step_with_ready_grads returned False after finite grad check"
-
-    if args.backend.overlap_param_gather:
-        for model_chunk in model:
-            model_chunk.start_param_sync(force_sync=True)
-
     # Include stub sub-optimizers for collectives so every rank in a ChainedOptimizer
     # enters the exact same sequence of grad_stats_parallel_group all_reduces.
     diag_sub_opts = (
@@ -193,13 +187,30 @@ def full_ft_optim_step(
         )  # config-access-exempt: optimizer wrappers differ in chained_optimizers support
         else sub_opts
     )
+    step = next_diagnostic_step(optimizer)
+    run_adam_diag = step == 1 or step % 10 == 0
+    pre_step_g2v_ratio = compute_pre_step_adam_g2v_ratio(diag_sub_opts) if run_adam_diag else None
+
+    update_successful = optimizer.step_with_ready_grads()
+    assert update_successful, "Full-FT optimizer step_with_ready_grads returned False after finite grad check"
+
+    if args.backend.overlap_param_gather:
+        for model_chunk in model:
+            model_chunk.start_param_sync(force_sync=True)
+
     metrics = clip_metrics(grad_norm_val, grad_clip_norm)
     param_norm = compute_optimizer_param_norm(diag_sub_opts)
     if param_norm is not None:
         metrics["param_norm"] = param_norm
-    step = next_diagnostic_step(optimizer)
-    if step == 1 or step % 25 == 0:
-        metrics.update(compute_adam_state_diagnostics(diag_sub_opts, metrics["post_clip_grad_norm"]))
+    if run_adam_diag:
+        metrics.update(
+            compute_adam_state_diagnostics(
+                diag_sub_opts,
+                metrics["post_clip_grad_norm"],
+                param_norm=param_norm,
+                pre_step_g2v_ratio=pre_step_g2v_ratio,
+            )
+        )
 
     ModelCompanionWeightVersionUtils.bump_weight_version(model)
     _zero_grads(model, optimizer, disable_optimizer=False)

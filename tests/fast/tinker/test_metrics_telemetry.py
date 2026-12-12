@@ -693,6 +693,11 @@ def test_adam_state_diagnostics_analytical_and_immutable() -> None:
     expected_u = g / (g.abs() + 1e-2)
     expected_rms = float(torch.sqrt(expected_u.square().mean()).item())
     assert diag["adam_rms_update"] == pytest.approx(expected_rms, rel=1e-5)
+    expected_delta = 1e-3 * (expected_u + 0.01 * p.detach())
+    expected_update_norm = float(torch.linalg.vector_norm(expected_delta).item())
+    expected_param_norm = float(torch.linalg.vector_norm(p.detach()).item())
+    assert diag["update_norm"] == pytest.approx(expected_update_norm, rel=1e-4)
+    assert diag["update_to_weight_ratio"] == pytest.approx(expected_update_norm / expected_param_norm, rel=1e-4)
 
     # Non-Adam optimizer (SGD) returns {} cleanly
     sgd = torch.optim.SGD([p], lr=1e-3)
@@ -752,8 +757,11 @@ def test_full_ft_optim_step_diagnostics_cadence_and_nonfinite_skip(monkeypatch: 
     param = torch.nn.Parameter(torch.tensor([3.0, 4.0], dtype=torch.float32))
     adam_opt = torch.optim.AdamW([param], lr=1e-3, betas=(0.9, 0.95), eps=1e-8)
 
-    def _step():
+    def _prepare_grads():
         param.grad = torch.tensor([0.6, 0.8], dtype=torch.float32)
+        return False
+
+    def _step():
         adam_opt.step()
         return True
 
@@ -772,7 +780,7 @@ def test_full_ft_optim_step_diagnostics_cadence_and_nonfinite_skip(monkeypatch: 
     monkeypatch.setattr(tinker_model, "clip_grad_by_total_norm_fp32", lambda *a, **k: None)
 
     optimizer = SimpleNamespace(
-        prepare_grads=lambda: False,
+        prepare_grads=_prepare_grads,
         get_grad_norm=lambda: 2.0,
         step_with_ready_grads=_step,
     )
@@ -786,7 +794,7 @@ def test_full_ft_optim_step_diagnostics_cadence_and_nonfinite_skip(monkeypatch: 
         "grad_clip_norm": 1.0,
     }
 
-    # Step 1: emits clip + param_norm + Adam state diagnostics
+    # Step 1: emits clip + param_norm + post-step Adam state diagnostics; omits adam_g2v_ratio (no prior v_{t-1})
     stepped, m1 = tinker_model.full_ft_optim_step(args, [], optimizer, adam_params, has_accumulated_grads=False)
     assert stepped is True
     assert json.dumps(m1)
@@ -795,20 +803,26 @@ def test_full_ft_optim_step_diagnostics_cadence_and_nonfinite_skip(monkeypatch: 
     assert m1["grad_clipped"] == 1.0
     assert m1["grad_clip_ratio"] == pytest.approx(0.5)
     assert m1["param_norm"] == pytest.approx(float(torch.linalg.vector_norm(param.detach()).item()))
-    assert {"adam_g2v_ratio", "adam_rms_update", "adam_eps_dom_frac"} <= set(m1)
+    assert {"adam_rms_update", "adam_eps_dom_frac", "update_norm", "update_to_weight_ratio"} <= set(m1)
+    assert "adam_g2v_ratio" not in m1
 
     # Step 2: skips periodic Adam state diagnostics
     stepped, m2 = tinker_model.full_ft_optim_step(args, [], optimizer, adam_params, has_accumulated_grads=False)
     assert stepped is True
     assert "param_norm" in m2
     assert "adam_g2v_ratio" not in m2
+    assert "adam_rms_update" not in m2
 
-    # Advance to step 25: Adam state diagnostics fire again
-    for _ in range(22):
+    # Advance to step 10: pre-step adam_g2v_ratio and post-step Adam state diagnostics both fire
+    for _ in range(7):
         tinker_model.full_ft_optim_step(args, [], optimizer, adam_params, has_accumulated_grads=False)
-    stepped, m25 = tinker_model.full_ft_optim_step(args, [], optimizer, adam_params, has_accumulated_grads=False)
+    stepped, m10 = tinker_model.full_ft_optim_step(args, [], optimizer, adam_params, has_accumulated_grads=False)
     assert stepped is True
-    assert {"adam_g2v_ratio", "adam_rms_update", "adam_eps_dom_frac"} <= set(m25)
+    assert {"adam_g2v_ratio", "adam_rms_update", "adam_eps_dom_frac", "update_norm", "update_to_weight_ratio"} <= set(
+        m10
+    )
+    # Constant grad over steps 1..10 => sqrt(v_hat_9) == |g_10| => coordinate-wise g2v_ratio == 1.0
+    assert m10["adam_g2v_ratio"] == pytest.approx(1.0, rel=1e-5)
 
     # Non-finite grad preserves exact {"skipped_nonfinite": 1.0}
     bad_opt = SimpleNamespace(
@@ -996,25 +1010,19 @@ def test_full_ft_chained_optimizer_with_stub_rank_no_deadlock(monkeypatch: pytes
     stub_moe_0 = SimpleNamespace(is_stub_optimizer=True, grad_stats_parallel_group="moe_pg")
     chain_0 = SimpleNamespace(
         chained_optimizers=[_make_sub(opt_dense_0, p_dense_0, "dense_pg"), stub_moe_0],
-        prepare_grads=lambda: False,
+        prepare_grads=lambda: (setattr(p_dense_0, "grad", torch.tensor([1.0, 0.0])), False)[-1],
         get_grad_norm=lambda: 2.0,
-        step_with_ready_grads=lambda: (
-            setattr(p_dense_0, "grad", torch.tensor([1.0, 0.0])),
-            opt_dense_0.step(),
-            True,
-        )[-1],
+        step_with_ready_grads=lambda: (opt_dense_0.step(), True)[-1],
     )
     chain_1 = SimpleNamespace(
         chained_optimizers=[_make_sub(opt_dense_1, p_dense_1, "dense_pg"), _make_sub(opt_moe_1, p_moe_1, "moe_pg")],
-        prepare_grads=lambda: False,
-        get_grad_norm=lambda: 2.0,
-        step_with_ready_grads=lambda: (
+        prepare_grads=lambda: (
             setattr(p_dense_1, "grad", torch.tensor([0.0, 1.0])),
             setattr(p_moe_1, "grad", torch.tensor([2.0])),
-            opt_dense_1.step(),
-            opt_moe_1.step(),
-            True,
+            False,
         )[-1],
+        get_grad_norm=lambda: 2.0,
+        step_with_ready_grads=lambda: (opt_dense_1.step(), opt_moe_1.step(), True)[-1],
     )
     args = SimpleNamespace(backend=SimpleNamespace(overlap_param_gather=False))
     adam_params = {
@@ -1026,15 +1034,22 @@ def test_full_ft_chained_optimizer_with_stub_rank_no_deadlock(monkeypatch: pytes
         "grad_clip_norm": 1.0,
     }
 
-    results: list[dict[str, float] | None] = [None, None]
+    results_step1: list[dict[str, float] | None] = [None, None]
+    results_step10: list[dict[str, float] | None] = [None, None]
     errors: list[BaseException] = []
 
     def worker(rank: int, opt_obj: object) -> None:
         try:
             threading.current_thread().rank_id = rank  # type: ignore[attr-defined]
-            stepped, m = tinker_model.full_ft_optim_step(args, [], opt_obj, adam_params, has_accumulated_grads=False)
+            stepped, m1 = tinker_model.full_ft_optim_step(args, [], opt_obj, adam_params, has_accumulated_grads=False)
             assert stepped is True
-            results[rank] = m
+            results_step1[rank] = m1
+            for _ in range(8):
+                stepped, _ = tinker_model.full_ft_optim_step(args, [], opt_obj, adam_params, has_accumulated_grads=False)
+                assert stepped is True
+            stepped, m10 = tinker_model.full_ft_optim_step(args, [], opt_obj, adam_params, has_accumulated_grads=False)
+            assert stepped is True
+            results_step10[rank] = m10
         except BaseException as exc:
             errors.append(exc)
 
@@ -1045,10 +1060,16 @@ def test_full_ft_chained_optimizer_with_stub_rank_no_deadlock(monkeypatch: pytes
     t0.join()
     t1.join()
     assert not errors, f"Full-FT stub-rank collective errors: {errors}"
-    assert results[0] is not None and results[1] is not None
-    assert results[0]["param_norm"] == pytest.approx(results[1]["param_norm"], rel=1e-6)
-    assert results[0]["adam_g2v_ratio"] == pytest.approx(results[1]["adam_g2v_ratio"], rel=1e-6)
-    assert results[0]["adam_rms_update"] == pytest.approx(results[1]["adam_rms_update"], rel=1e-6)
+    assert results_step1[0] is not None and results_step1[1] is not None
+    assert "adam_g2v_ratio" not in results_step1[0]
+    assert "adam_g2v_ratio" not in results_step1[1]
+    assert results_step1[0]["param_norm"] == pytest.approx(results_step1[1]["param_norm"], rel=1e-6)
+    assert results_step1[0]["adam_rms_update"] == pytest.approx(results_step1[1]["adam_rms_update"], rel=1e-6)
+
+    assert results_step10[0] is not None and results_step10[1] is not None
+    assert results_step10[0]["param_norm"] == pytest.approx(results_step10[1]["param_norm"], rel=1e-6)
+    assert results_step10[0]["adam_g2v_ratio"] == pytest.approx(results_step10[1]["adam_g2v_ratio"], rel=1e-6)
+    assert results_step10[0]["adam_rms_update"] == pytest.approx(results_step10[1]["adam_rms_update"], rel=1e-6)
 
 
 def test_slot_optimizer_uneven_chained_len_no_deadlock_and_post_allgather_lora_diag(
@@ -1154,3 +1175,797 @@ def test_slot_optimizer_uneven_chained_len_no_deadlock_and_post_allgather_lora_d
         assert out["lora_b_over_a_norm_ratio"] == pytest.approx(2.0, rel=1e-5)
         assert out["lora_effective_rank_util"] == pytest.approx(1.0, rel=1e-4)
         assert out["lora_stable_rank"] == pytest.approx(2.0, rel=1e-4)
+
+
+# ---------------------------------------------------------------------------
+# 4. P0/P1/P2 Regressions: pre-step adam_g2v_ratio, TP dedup, LoRA rank &
+#    TP-exact Gram SVD, _VocabParallelEntropy vocab padding, actor reset, fp64 z_loss
+# ---------------------------------------------------------------------------
+
+
+def test_pre_step_adam_g2v_ratio_detects_clipped_and_coordinate_spikes_and_decoupled_grad(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0 regression: pre-step coordinate-wise adam_g2v_ratio detects spikes even when clipped to 1.0,
+    reaches > 6.0 (breaking old 1/sqrt(1-beta2) post-step cap), reads decoupled_grad, and stays immutable."""
+    tinker_model = importlib.import_module("miles.backends.megatron_utils.tinker_model")
+
+    # Case 1: 9 steps with small grad [0.05, 0.05], then step 10 huge spike [10.0, 10.0] clipped to norm 1.0
+    p = torch.nn.Parameter(torch.tensor([1.0, 1.0], dtype=torch.float32))
+    adam_opt = torch.optim.AdamW([p], lr=1e-3, betas=(0.9, 0.95), eps=1e-8)
+    step_idx = [0]
+
+    def _prepare_grads():
+        step_idx[0] += 1
+        if step_idx[0] < 10:
+            p.grad = torch.tensor([0.05, 0.05], dtype=torch.float32)
+        else:
+            p.grad = torch.tensor([10.0, 10.0], dtype=torch.float32)
+        return False
+
+    def _real_clip(params, max_norm, total_norm, use_decoupled_grad=False):
+        if max_norm > 0.0 and total_norm > max_norm:
+            scale = max_norm / total_norm
+            for param in params:
+                g = getattr(param, "decoupled_grad", None) if use_decoupled_grad else param.grad
+                if g is not None:
+                    g.mul_(scale)
+
+    sub_opt = SimpleNamespace(
+        optimizer=adam_opt,
+        param_groups=adam_opt.param_groups,
+        config=SimpleNamespace(
+            use_precision_aware_optimizer=False,
+            use_precision_aware_optimizer_no_fp8_or_ds_fp8=False,
+        ),
+        get_parameters=lambda: [p],
+    )
+    monkeypatch.setattr(tinker_model, "non_stub_optimizers", lambda _opt: [sub_opt])
+    monkeypatch.setattr(tinker_model, "finalize_model_grads_with_empty_cache", lambda m: None)
+    monkeypatch.setattr(tinker_model, "_zero_grads", lambda m, o, disable_optimizer=False: None)
+    monkeypatch.setattr(tinker_model, "clip_grad_by_total_norm_fp32", _real_clip)
+
+    optimizer = SimpleNamespace(
+        prepare_grads=_prepare_grads,
+        get_grad_norm=lambda: float(torch.linalg.vector_norm(p.grad).item()),
+        step_with_ready_grads=lambda: (adam_opt.step(), True)[-1],
+    )
+    args = SimpleNamespace(backend=SimpleNamespace(overlap_param_gather=False))
+    adam_params = {
+        "learning_rate": 1e-3,
+        "beta1": 0.9,
+        "beta2": 0.95,
+        "eps": 1e-8,
+        "weight_decay": 0.0,
+        "grad_clip_norm": 1.0,
+    }
+
+    # Fresh optimizer before step 1 has no prior v_{t-1} => None
+    assert optim_diagnostics.compute_pre_step_adam_g2v_ratio([sub_opt]) is None
+
+    for _ in range(9):
+        stepped, _ = tinker_model.full_ft_optim_step(args, [], optimizer, adam_params, has_accumulated_grads=False)
+        assert stepped is True
+
+    # On step 10: clipped grad is [1/sqrt(2), 1/sqrt(2)], prior sqrt(v_hat_9) == 0.05 => ratio == 10*sqrt(2) ~= 14.14 > 6.0
+    rng_before = torch.get_rng_state()
+    stepped, m10 = tinker_model.full_ft_optim_step(args, [], optimizer, adam_params, has_accumulated_grads=False)
+    assert stepped is True
+    assert torch.equal(rng_before, torch.get_rng_state()), "pre-step g2v must invoke zero RNG ops"
+    assert m10["post_clip_grad_norm"] == pytest.approx(1.0)
+    assert m10["adam_g2v_ratio"] == pytest.approx(math.sqrt(0.5) / (0.05 + 1e-8), rel=1e-4)
+    assert m10["adam_g2v_ratio"] > 6.0, "must exceed dashboard bad threshold even when clipped to 1.0"
+
+    # Case 2: coordinate-rotation spike where ||g_t|| == 1.0 on EVERY step (old scalar-norm ratio locked at 1.0)
+    p2 = torch.nn.Parameter(torch.tensor([1.0, 1.0], dtype=torch.float32))
+    opt2 = torch.optim.AdamW([p2], lr=1e-3, betas=(0.9, 0.95), eps=1e-8)
+    for _ in range(9):
+        p2.grad = torch.tensor([1.0, 1e-4], dtype=torch.float32)
+        opt2.step()
+    p2.grad = torch.tensor([1e-4, 1.0], dtype=torch.float32)  # ||g|| still ~1.0, coord 1 spiked 10,000x!
+    v_before = opt2.state[p2]["exp_avg_sq"].clone()
+    g_before = p2.grad.clone()
+    coord_ratio = optim_diagnostics.compute_pre_step_adam_g2v_ratio([opt2])
+    assert torch.equal(opt2.state[p2]["exp_avg_sq"], v_before)
+    assert torch.equal(p2.grad, g_before)
+    expected_coord_ratio = math.sqrt(((1e-4 / (1.0 + 1e-8)) ** 2 + (1.0 / (1e-4 + 1e-8)) ** 2) / 2.0)
+    assert coord_ratio == pytest.approx(expected_coord_ratio, rel=1e-4)
+    assert coord_ratio > 5000.0
+
+    # Case 3: precision-aware decoupled_grad (param.grad is None, grad lives on param.decoupled_grad)
+    p3 = torch.nn.Parameter(torch.tensor([2.0, -2.0], dtype=torch.float32))
+    opt3 = torch.optim.AdamW([p3], lr=1e-3, betas=(0.9, 0.95), eps=1e-8)
+    p3.grad = torch.tensor([0.2, 0.2], dtype=torch.float32)
+    opt3.step()
+    p3.grad = None
+    p3.decoupled_grad = torch.tensor([2.0, -2.0], dtype=torch.float32)
+    sub_decoupled = SimpleNamespace(
+        optimizer=opt3,
+        param_groups=opt3.param_groups,
+        config=SimpleNamespace(
+            use_precision_aware_optimizer=True,
+            use_precision_aware_optimizer_no_fp8_or_ds_fp8=True,
+        ),
+        get_parameters=lambda: [p3],
+    )
+    decoupled_ratio = optim_diagnostics.compute_pre_step_adam_g2v_ratio([sub_decoupled])
+    assert decoupled_ratio == pytest.approx(2.0 / (0.2 + 1e-8), rel=1e-4)
+
+    # Case 4: zero-initialized state with step == 0 returns None (never divides by eps)
+    p4 = torch.nn.Parameter(torch.tensor([1.0, 2.0], dtype=torch.float32))
+    p4.grad = torch.tensor([1.0, 1.0], dtype=torch.float32)
+    zero_init_opt = SimpleNamespace(
+        state={p4: {"exp_avg": torch.zeros_like(p4), "exp_avg_sq": torch.zeros_like(p4)}},
+        param_groups=[{"params": [p4], "betas": (0.9, 0.95), "eps": 1e-8, "lr": 1e-3, "weight_decay": 0.0}],
+    )
+    assert optim_diagnostics.compute_pre_step_adam_g2v_ratio([zero_init_opt]) is None
+
+
+def test_tp4_and_shared_param_dedup_for_full_ft_and_slot_optimizer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """P0 regression: TP-replicated (LayerNorm / LoRA A_col / B_row) and shared params are never double-counted
+    under TP=4, while TP-sharded params and ETP=1 MoE expert params (allreduce=False) are fully preserved."""
+    import threading
+
+    lora_opt_mod = importlib.import_module("miles.backends.megatron_utils.lora.optimizer")
+
+    # Build TP=1 ground truth:
+    # - w_tp_full: 8 elements, split 2 per rank across TP=4 (tensor_model_parallel=True)
+    # - w_ln: 4 elements, replicated identically across TP=4 (tensor_model_parallel=False)
+    # - w_shared: 4 elements, marked shared=True (must be excluded on all ranks)
+    # - w_moe_full: 4 distinct 2-element expert weights across TP=4 with ETP=1 (allreduce=False, tp=False)
+    w_tp_full = torch.tensor([1.0, 2.0, 3.0, 4.0, -1.0, -2.0, 0.5, 1.5], dtype=torch.float32)
+    g1_tp_full = torch.tensor([0.2, 0.4, 0.3, 0.1, 0.5, 0.2, 0.4, 0.3], dtype=torch.float32)
+    g2_tp_full = torch.tensor([0.8, 0.2, 0.9, 0.5, 1.0, 0.6, 0.2, 0.9], dtype=torch.float32)
+
+    w_ln = torch.tensor([2.0, 3.0, 4.0, 5.0], dtype=torch.float32)
+    g1_ln = torch.tensor([0.1, 0.2, 0.3, 0.4], dtype=torch.float32)
+    g2_ln = torch.tensor([0.5, 0.6, 0.7, 0.8], dtype=torch.float32)
+
+    w_shared = torch.tensor([10.0, 10.0, 10.0, 10.0], dtype=torch.float32)
+
+    w_moe_full = torch.tensor([0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0], dtype=torch.float32)
+    g1_moe_full = torch.tensor([0.3, 0.1, 0.2, 0.4, 0.1, 0.5, 0.2, 0.3], dtype=torch.float32)
+    g2_moe_full = torch.tensor([0.6, 0.4, 0.8, 0.2, 0.5, 1.0, 0.4, 0.6], dtype=torch.float32)
+
+    # Single-rank ground truth (TP=1)
+    _set_trivial_parallel_state()
+    ref_tp = torch.nn.Parameter(w_tp_full.clone())
+    ref_ln = torch.nn.Parameter(w_ln.clone())
+    ref_moe = torch.nn.Parameter(w_moe_full.clone())
+    ref_opt = torch.optim.AdamW([ref_tp, ref_ln, ref_moe], lr=1e-2, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.01)
+    ref_tp.grad, ref_ln.grad, ref_moe.grad = g1_tp_full.clone(), g1_ln.clone(), g1_moe_full.clone()
+    ref_opt.step()
+    ref_tp.grad, ref_ln.grad, ref_moe.grad = g2_tp_full.clone(), g2_ln.clone(), g2_moe_full.clone()
+    ref_pre_g2v = optim_diagnostics.compute_pre_step_adam_g2v_ratio([ref_opt])
+    ref_opt.step()
+    ref_sub = SimpleNamespace(optimizer=ref_opt, get_parameters=lambda: [ref_tp, ref_ln, ref_moe])
+    ref_param_norm = optim_diagnostics.compute_optimizer_param_norm([ref_sub])
+    ref_diag = optim_diagnostics.compute_adam_state_diagnostics(
+        [ref_sub], 1.0, param_norm=ref_param_norm, pre_step_g2v_ratio=ref_pre_g2v
+    )
+
+    # Simulate 4-rank TP=4 DistributedOptimizer where shard params do NOT carry .tensor_model_parallel/.shared/.allreduce;
+    # metadata lives ONLY on model params mapped via model_float16_groups/shard_fp32_from_float16_groups & model_param_group_index_map!
+    monkeypatch.setattr(optim_diagnostics.dist, "is_available", lambda: True)
+    monkeypatch.setattr(optim_diagnostics.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(optim_diagnostics.dist, "get_backend", lambda group=None: "gloo")
+
+    local_tp = threading.local()
+    monkeypatch.setattr(
+        optim_diagnostics,
+        "_get_parallel_group_info",
+        lambda kind: (local_tp.rank, 4, "tp4") if kind == "tp" else (0, 1, None),
+    )
+
+    barrier = threading.Barrier(4, timeout=5.0)
+    lock = threading.Lock()
+    slots: dict[tuple[object, int], list[torch.Tensor]] = {}
+    counts: dict[tuple[int, object], int] = {}
+
+    def _tp4_all_reduce(tensor: torch.Tensor, op=torch.distributed.ReduceOp.SUM, group=None) -> None:
+        rank = local_tp.rank
+        key = (rank, group)
+        idx = counts.get(key, 0)
+        counts[key] = idx + 1
+        with lock:
+            slots.setdefault((group, idx), []).append(tensor.clone())
+        barrier.wait()
+        vals = slots[(group, idx)]
+        tensor.copy_(sum(vals[1:], vals[0]))
+        barrier.wait()
+
+    monkeypatch.setattr(optim_diagnostics.dist, "all_reduce", _tp4_all_reduce)
+
+    rank_outputs: list[tuple[float, float, dict[str, float]] | None] = [None] * 4
+    errors: list[BaseException] = []
+
+    def full_ft_worker(rank: int) -> None:
+        try:
+            local_tp.rank = rank
+            # Model params carry Megatron attributes
+            m_tp = torch.nn.Parameter(w_tp_full[rank * 2 : (rank + 1) * 2].clone())
+            m_tp.tensor_model_parallel = True
+            m_ln = torch.nn.Parameter(w_ln.clone())
+            m_ln.tensor_model_parallel = False
+            m_shared = torch.nn.Parameter(w_shared.clone())
+            m_shared.shared = True
+            m_moe = torch.nn.Parameter(w_moe_full[rank * 2 : (rank + 1) * 2].clone())
+            m_moe.allreduce = False
+            m_moe.tensor_model_parallel = False
+
+            # Shard FP32 params intentionally have NO Megatron attributes (tests model_param_map!)
+            s_tp = torch.nn.Parameter(m_tp.detach().clone())
+            s_ln = torch.nn.Parameter(m_ln.detach().clone())
+            s_shared = torch.nn.Parameter(m_shared.detach().clone())
+            s_moe = torch.nn.Parameter(m_moe.detach().clone())
+
+            opt = torch.optim.AdamW([s_tp, s_ln, s_shared, s_moe], lr=1e-2, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.01)
+            s_tp.grad = g1_tp_full[rank * 2 : (rank + 1) * 2].clone()
+            s_ln.grad = g1_ln.clone()
+            s_shared.grad = torch.ones_like(s_shared) * 99.0
+            s_moe.grad = g1_moe_full[rank * 2 : (rank + 1) * 2].clone()
+            opt.step()
+
+            s_tp.grad = g2_tp_full[rank * 2 : (rank + 1) * 2].clone()
+            s_ln.grad = g2_ln.clone()
+            s_shared.grad = torch.ones_like(s_shared) * 99.0
+            s_moe.grad = g2_moe_full[rank * 2 : (rank + 1) * 2].clone()
+
+            dist_opt = SimpleNamespace(
+                is_stub_optimizer=False,
+                optimizer=opt,
+                grad_stats_parallel_group="world",
+                model_float16_groups=[[m_tp, m_ln, m_shared, m_moe]],
+                shard_fp32_from_float16_groups=[[s_tp, s_ln, s_shared, s_moe]],
+                model_param_group_index_map={m_tp: (0, 0), m_ln: (0, 1), m_shared: (0, 2), m_moe: (0, 3)},
+                get_parameters=lambda: [s_tp, s_ln, s_shared, s_moe],
+            )
+            pre_g2v = optim_diagnostics.compute_pre_step_adam_g2v_ratio([dist_opt])
+            opt.step()
+            pnorm = optim_diagnostics.compute_optimizer_param_norm([dist_opt])
+            diag = optim_diagnostics.compute_adam_state_diagnostics(
+                [dist_opt], 1.0, param_norm=pnorm, pre_step_g2v_ratio=pre_g2v
+            )
+            rank_outputs[rank] = (pnorm, pre_g2v, diag)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=full_ft_worker, args=(r,)) for r in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors, f"TP=4 Full-FT dedup errors: {errors}"
+
+    for r in range(4):
+        pnorm, pre_g2v, diag = rank_outputs[r]
+        assert pnorm == pytest.approx(ref_param_norm, rel=1e-5)
+        assert pre_g2v == pytest.approx(ref_pre_g2v, rel=1e-5)
+        for key in ("adam_g2v_ratio", "adam_rms_update", "adam_eps_dom_frac", "update_norm", "update_to_weight_ratio"):
+            assert diag[key] == pytest.approx(ref_diag[key], rel=1e-5), f"rank {r} mismatch on {key}"
+
+    # Now verify SlotOptimizer._clip_and_step_only under TP=4 does NOT inflate param_norm by 2x
+    gen = torch.Generator().manual_seed(321)
+    a_col_full = torch.randn(4, 16, generator=gen)  # replicated across TP
+    b_col_full = torch.randn(20, 4, generator=gen)  # sharded along dim 0 across TP=4 (5 rows/rank)
+    a_row_full = torch.randn(4, 24, generator=gen)  # sharded along dim 1 across TP=4 (6 cols/rank)
+    b_row_full = torch.randn(16, 4, generator=gen)  # replicated across TP
+    expected_lora_pnorm = math.sqrt(
+        sum(float(t.pow(2).sum().item()) for t in (a_col_full, b_col_full, a_row_full, b_row_full))
+    )
+
+    monkeypatch.setattr(lora_opt_mod, "get_grad_norm_fp32", lambda _g, grad_stats_parallel_group=None: 1.0)
+    monkeypatch.setattr(lora_opt_mod, "clip_grad_by_total_norm_fp32", lambda *a, **k: None)
+    slots.clear()
+    counts.clear()
+    slot_pnorms: list[float | None] = [None] * 4
+    errors.clear()
+
+    def slot_worker(rank: int) -> None:
+        try:
+            local_tp.rank = rank
+            m_ac = torch.nn.Parameter(a_col_full.clone())
+            m_ac.tensor_model_parallel = False
+            m_bc = torch.nn.Parameter(b_col_full[rank * 5 : (rank + 1) * 5].clone())
+            m_bc.tensor_model_parallel = True
+            m_ar = torch.nn.Parameter(a_row_full[:, rank * 6 : (rank + 1) * 6].clone())
+            m_ar.tensor_model_parallel = True
+            m_br = torch.nn.Parameter(b_row_full.clone())
+            m_br.tensor_model_parallel = False
+
+            # FP32 masters without attributes -> resolved via float16_groups/fp32_from_float16_groups
+            masters = [torch.nn.Parameter(m.detach().clone()) for m in (m_ac, m_bc, m_ar, m_br)]
+            child = SimpleNamespace(
+                float16_groups=[[m_ac, m_bc, m_ar, m_br]],
+                fp32_from_float16_groups=[masters],
+                get_grads_for_grad_norm=lambda: [],
+                get_parameters=lambda: masters,
+                step_with_ready_grads=lambda: None,
+            )
+            slot_opt = lora_opt_mod.SlotOptimizer.__new__(lora_opt_mod.SlotOptimizer)
+            slot_opt.slot = 0
+            slot_opt._slot_params = [m_ac, m_bc, m_ar, m_br]
+            slot_opt._inner = SimpleNamespace(chained_optimizers=[child])
+            m = slot_opt._clip_and_step_only(clip_grad=1.0)
+            slot_pnorms[rank] = m["param_norm"]
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=slot_worker, args=(r,)) for r in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors, f"TP=4 SlotOptimizer dedup errors: {errors}"
+    for r in range(4):
+        assert slot_pnorms[r] == pytest.approx(expected_lora_pnorm, rel=1e-5)
+
+
+def test_lora_nominal_rank_gram_svd_3d_moe_and_tp_dp_pp_distributed_reduction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1 regression: nominal_rank < max_rank reports erank_util == 1.0, Gram-SVD matches full B@A SVD
+    to <1e-5 across TP=4, 3D MoE experts 0..E-1 are all included, DP never double-counts, PP empty stage never deadlocks."""
+    import threading
+
+    lora_opt_mod = importlib.import_module("miles.backends.megatron_utils.lora.optimizer")
+    _set_trivial_parallel_state()
+
+    # 1. nominal_rank = 8 padded inside max_rank = 32 slot (zeros in rows/cols 8..31)
+    gen = torch.Generator().manual_seed(2026)
+    r, max_r, d_in, d_out = 8, 32, 32, 40
+    q_b, _ = torch.linalg.qr(torch.randn(d_out, r, generator=gen), mode="reduced")
+    q_a, _ = torch.linalg.qr(torch.randn(d_in, r, generator=gen), mode="reduced")
+    a_padded = torch.zeros(max_r, d_in)
+    b_padded = torch.zeros(d_out, max_r)
+    a_padded[:r, :] = 2.0 * q_a.T
+    b_padded[:, :r] = 3.0 * q_b
+
+    # Without nominal_rank (legacy max_rank=32), erank_util would be 8/32 = 0.25; with nominal_rank=8 it is 1.0!
+    diag_nominal = optim_diagnostics.compute_lora_ab_diagnostics(
+        [(a_padded, b_padded)], include_spectral=True, nominal_rank=r
+    )
+    assert diag_nominal["lora_effective_rank_util"] == pytest.approx(1.0, rel=1e-5)
+    assert diag_nominal["lora_stable_rank"] == pytest.approx(float(r), rel=1e-5)
+
+    # SlotOptimizer stores _lora_rank and forwards nominal_rank automatically (and lora_model.load_slot passes rank=)
+    lora_model_mod = importlib.import_module("miles.backends.megatron_utils.lora.model")
+    captured_slot_init: dict[str, object] = {}
+
+    class _RecordingSlotOpt:
+        def __init__(self, args, model, slot, slot_params, *, rank=None):
+            captured_slot_init.update(slot=slot, rank=rank, n_params=len(slot_params))
+
+        def zero_grads(self):
+            captured_slot_init["zeroed"] = True
+
+    monkeypatch.setattr(lora_model_mod, "SlotOptimizer", _RecordingSlotOpt)
+    fake_slots = SimpleNamespace(
+        init=lambda slot, rank, alpha, seed=None: captured_slot_init.update(init_rank=rank),
+        slot_parameters=lambda slot: [a_padded, b_padded],
+    )
+    lora_model_mod.load_slot(SimpleNamespace(), [], fake_slots, slot=2, rank=r, alpha=16.0, seed=7)
+    assert captured_slot_init == {"init_rank": r, "slot": 2, "rank": r, "n_params": 2, "zeroed": True}
+
+    slot_opt = lora_opt_mod.SlotOptimizer.__new__(lora_opt_mod.SlotOptimizer)
+    slot_opt.slot = 0
+    slot_opt._lora_rank = r
+    slot_opt._lora_ab_pairs = [(a_padded, b_padded)]
+    diag_slot = slot_opt.collect_lora_diagnostics()
+    assert diag_slot["lora_effective_rank_util"] == pytest.approx(1.0, rel=1e-5)
+    assert diag_slot["lora_stable_rank"] == pytest.approx(float(r), rel=1e-5)
+
+    # 2. Gram-matrix singular values equal full torch.linalg.svdvals(B @ A) to < 1e-5
+    b_rand = torch.randn(128, 12, generator=gen, dtype=torch.float32)
+    a_rand = torch.randn(12, 96, generator=gen, dtype=torch.float32)
+    s_ref = torch.linalg.svdvals(b_rand.double() @ a_rand.double())[:12]
+    s_gram = optim_diagnostics._singular_values_from_gram(
+        a_rand.double() @ a_rand.double().T,
+        b_rand.double().T @ b_rand.double(),
+    )
+    torch.testing.assert_close(s_gram, s_ref, rtol=1e-5, atol=1e-5)
+
+    # 3. 3D MoE tensors: expert 0 is rank-1, expert 1 is full-rank => mean erank_util = (1/4 + 1.0)/2 = 0.625
+    u0 = torch.randn(16, 1, generator=gen)
+    v0 = torch.randn(1, 12, generator=gen)
+    a_e0 = torch.cat([v0, 2 * v0, -v0, 0.5 * v0], dim=0)
+    b_e0 = torch.cat([u0, -0.5 * u0, 1.5 * u0, 0.25 * u0], dim=1)
+    q_b1, _ = torch.linalg.qr(torch.randn(16, 4, generator=gen), mode="reduced")
+    q_a1, _ = torch.linalg.qr(torch.randn(12, 4, generator=gen), mode="reduced")
+    a_e1, b_e1 = q_a1.T.contiguous(), (2.0 * q_b1).contiguous()
+    a_3d = torch.stack([a_e0, a_e1], dim=0)  # [2, 4, 12]
+    b_3d = torch.stack([b_e0, b_e1], dim=0)  # [2, 16, 4]
+    diag_3d = optim_diagnostics.compute_lora_ab_diagnostics([(a_3d, b_3d)], include_spectral=True)
+    expected_3d_ratio = float(torch.linalg.vector_norm(b_3d).item()) / (float(torch.linalg.vector_norm(a_3d).item()) + 1e-12)
+    assert diag_3d["lora_b_over_a_norm_ratio"] == pytest.approx(expected_3d_ratio, rel=1e-5)
+    assert diag_3d["lora_effective_rank_util"] == pytest.approx(0.625, rel=1e-4)
+    assert diag_3d["lora_stable_rank"] == pytest.approx(2.5, rel=1e-4)
+
+    # 4. TP=4 x DP=2 lockstep: ColumnParallel (B row-sharded, A replicated) + RowParallel (A col-sharded, B replicated)
+    #    padded from nominal_rank=6 to max_rank=16 -> exact match with unsharded TP=1 and NO DP double-counting!
+    r_nom, r_pad = 6, 16
+    a_col = torch.zeros(r_pad, 24)
+    b_col = torch.zeros(32, r_pad)
+    a_col[:r_nom, :] = torch.randn(r_nom, 24, generator=gen)
+    b_col[:, :r_nom] = torch.randn(32, r_nom, generator=gen)
+
+    a_row = torch.zeros(r_pad, 28)
+    b_row = torch.zeros(24, r_pad)
+    a_row[:r_nom, :] = torch.randn(r_nom, 28, generator=gen)
+    b_row[:, :r_nom] = torch.randn(24, r_nom, generator=gen)
+
+    ref_tp1 = optim_diagnostics.compute_lora_ab_diagnostics(
+        [(a_col, b_col), (a_row, b_row)], include_spectral=True, nominal_rank=r_nom
+    )
+
+    local_ctx = threading.local()
+    barrier_tp = [threading.Barrier(4, timeout=5.0) for _ in range(2)]  # 2 independent DP groups of 4 TP ranks
+    lock = threading.Lock()
+    slots_tp: dict[tuple[int, int], list[torch.Tensor]] = {}
+    counts_tp: dict[tuple[int, int], int] = {}
+
+    def _tp_all_reduce(tensor: torch.Tensor, op=torch.distributed.ReduceOp.SUM, group=None) -> None:
+        dp_rank, tp_rank = local_ctx.dp_rank, local_ctx.tp_rank
+        assert group == f"tp_group_dp{dp_rank}", f"unexpected reduction group {group!r}"
+        idx = counts_tp.get((dp_rank, tp_rank), 0)
+        counts_tp[(dp_rank, tp_rank)] = idx + 1
+        with lock:
+            slots_tp.setdefault((dp_rank, idx), []).append(tensor.clone())
+        barrier_tp[dp_rank].wait()
+        vals = slots_tp[(dp_rank, idx)]
+        tensor.copy_(sum(vals[1:], vals[0]))
+        barrier_tp[dp_rank].wait()
+
+    monkeypatch.setattr(optim_diagnostics.dist, "all_reduce", _tp_all_reduce)
+    monkeypatch.setattr(
+        optim_diagnostics,
+        "_get_parallel_group_info",
+        lambda kind: (local_ctx.tp_rank, 4, f"tp_group_dp{local_ctx.dp_rank}") if kind == "tp" else (0, 1, None),
+    )
+
+    tp_dp_results: dict[tuple[int, int], dict[str, float]] = {}
+    errors: list[BaseException] = []
+
+    def tp_dp_worker(dp_rank: int, tp_rank: int) -> None:
+        try:
+            local_ctx.dp_rank = dp_rank
+            local_ctx.tp_rank = tp_rank
+            ac = torch.nn.Parameter(a_col.clone())
+            ac.tensor_model_parallel = False
+            bc = torch.nn.Parameter(b_col[tp_rank * 8 : (tp_rank + 1) * 8].clone())
+            bc.tensor_model_parallel = True
+            ar = torch.nn.Parameter(a_row[:, tp_rank * 7 : (tp_rank + 1) * 7].clone())
+            ar.tensor_model_parallel = True
+            br = torch.nn.Parameter(b_row.clone())
+            br.tensor_model_parallel = False
+            tp_dp_results[(dp_rank, tp_rank)] = optim_diagnostics.compute_lora_ab_diagnostics(
+                [(ac, bc), (ar, br)], include_spectral=True, nominal_rank=r_nom
+            )
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=tp_dp_worker, args=(d, t)) for d in range(2) for t in range(4)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert not errors, f"TP=4 x DP=2 LoRA diag errors: {errors}"
+    for key, res in tp_dp_results.items():
+        for metric in ("lora_b_over_a_norm_ratio", "lora_effective_rank_util", "lora_stable_rank"):
+            assert res[metric] == pytest.approx(ref_tp1[metric], rel=1e-5), f"{key} mismatch on {metric}"
+
+    # 5. PP=2 where stage 0 has empty ab_pairs=[] and stage 1 has real pairs -> no deadlock, both stages agree
+    barrier_pp = threading.Barrier(2, timeout=5.0)
+    slots_pp: dict[int, list[torch.Tensor]] = {}
+    counts_pp = [0, 0]
+
+    def _pp_all_reduce(tensor: torch.Tensor, op=torch.distributed.ReduceOp.SUM, group=None) -> None:
+        assert group == "pp_group"
+        rank = local_ctx.pp_rank
+        idx = counts_pp[rank]
+        counts_pp[rank] = idx + 1
+        with lock:
+            slots_pp.setdefault(idx, []).append(tensor.clone())
+        barrier_pp.wait()
+        vals = slots_pp[idx]
+        tensor.copy_(vals[0] + vals[1])
+        barrier_pp.wait()
+
+    monkeypatch.setattr(optim_diagnostics.dist, "all_reduce", _pp_all_reduce)
+    monkeypatch.setattr(
+        optim_diagnostics,
+        "_get_parallel_group_info",
+        lambda kind: (local_ctx.pp_rank, 2, "pp_group") if kind == "pp" else (0, 1, None),
+    )
+
+    pp_results: list[dict[str, float] | None] = [None, None]
+    errors.clear()
+
+    def pp_worker(pp_rank: int) -> None:
+        try:
+            local_ctx.pp_rank = pp_rank
+            pairs = [] if pp_rank == 0 else [(a_col, b_col), (a_row, b_row)]
+            pp_results[pp_rank] = optim_diagnostics.compute_lora_ab_diagnostics(
+                pairs, include_spectral=True, nominal_rank=r_nom
+            )
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=pp_worker, args=(p,)) for p in range(2)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert not errors, f"PP=2 empty-stage LoRA diag errors: {errors}"
+    for p in range(2):
+        for metric in ("lora_b_over_a_norm_ratio", "lora_effective_rank_util", "lora_stable_rank"):
+            assert pp_results[p][metric] == pytest.approx(ref_tp1[metric], rel=1e-5)
+
+
+def test_vocab_parallel_entropy_ignores_padded_vocab_forward_and_backward(monkeypatch: pytest.MonkeyPatch) -> None:
+    """P1 regression: _VocabParallelEntropy and calculate_log_probs_and_entropy ignore padded vocab columns
+    >= vocab_size (even with extreme values), produce zero grad on padded columns, never mutate logits,
+    and handle partial-padding (TP=2) and all-padding (TP=4) shards cleanly."""
+    import threading
+
+    from miles.backends.training_utils.loss.hub import math_utils
+
+    gen = torch.Generator().manual_seed(909)
+    rows = 5
+    true_vocab = 10
+    unpadded_logits = torch.randn(rows, true_vocab, generator=gen, dtype=torch.float32) * 2.0
+    grad_out = torch.randn(rows, generator=gen, dtype=torch.float32)
+
+    # Ground truth over true_vocab only
+    ref_in = unpadded_logits.clone().requires_grad_(True)
+    ref_lp = torch.log_softmax(ref_in, dim=-1)
+    ref_ent = -(ref_lp.exp() * ref_lp).sum(dim=-1)
+    ref_ent.backward(grad_out)
+    ref_grad = ref_in.grad.clone()
+
+    # 1. TP=1 with padded cols [10..15] poisoned with 1e4
+    padded_tp1 = torch.cat([unpadded_logits, torch.full((rows, 6), 1e4)], dim=-1)
+    tp1_in = padded_tp1.clone().requires_grad_(True)
+    tp1_orig = tp1_in.detach().clone()
+    ent_tp1 = math_utils.compute_entropy_from_logits(tp1_in, process_group=None, vocab_size=true_vocab)
+    ent_tp1.backward(grad_out)
+    assert torch.equal(tp1_in.detach(), tp1_orig), "_VocabParallelEntropy must not mutate input logits"
+    torch.testing.assert_close(ent_tp1.detach(), ref_ent.detach(), rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(tp1_in.grad[:, :true_vocab], ref_grad, rtol=1e-5, atol=1e-5)
+    assert torch.equal(tp1_in.grad[:, true_vocab:], torch.zeros(rows, 6))
+
+    # 2. calculate_log_probs_and_entropy(true_on_policy=False, with_entropy=True, vocab_size=true_vocab)
+    monkeypatch.setattr(
+        math_utils,
+        "compute_log_probs",
+        lambda logits, tokens, tp_group, **kwargs: torch.zeros((logits.size(0), 1), dtype=torch.float32),
+    )
+    _, ent_calc = math_utils.calculate_log_probs_and_entropy(
+        padded_tp1.clone(),
+        torch.zeros(rows, dtype=torch.long),
+        tp_group=None,
+        with_entropy=True,
+        entropy_requires_grad=False,
+        true_on_policy=False,
+        vocab_size=true_vocab,
+    )
+    assert ent_calc is not None and not ent_calc.requires_grad
+    torch.testing.assert_close(ent_calc, ref_ent.detach(), rtol=1e-5, atol=1e-5)
+
+    # 3. TP=4 lockstep with shard_size=4, true_vocab=6:
+    #    rank 0: cols 0..3 (4 valid)
+    #    rank 1: cols 4..7 (2 valid + 2 poisoned)
+    #    rank 2: cols 8..11 (0 valid, ALL poisoned!)
+    #    rank 3: cols 12..15 (0 valid, ALL poisoned!)
+    true_vocab_tp4 = 6
+    full_tp4_valid = unpadded_logits[:, :true_vocab_tp4].clone()
+    ref4_in = full_tp4_valid.clone().requires_grad_(True)
+    ref4_lp = torch.log_softmax(ref4_in, dim=-1)
+    ref4_ent = -(ref4_lp.exp() * ref4_lp).sum(dim=-1)
+    ref4_ent.backward(grad_out)
+    ref4_grad = ref4_in.grad.clone()
+
+    full_padded_tp4 = torch.cat([full_tp4_valid, torch.full((rows, 10), 1e4)], dim=-1)  # [5, 16]
+    shards = [full_padded_tp4[:, r * 4 : (r + 1) * 4].clone() for r in range(4)]
+
+    barrier = threading.Barrier(4, timeout=5.0)
+    lock = threading.Lock()
+    slots: dict[int, list[torch.Tensor]] = {}
+    step_ctr = [0, 0, 0, 0]
+
+    def _tp4_all_reduce(tensor: torch.Tensor, op=torch.distributed.ReduceOp.SUM, group=None) -> None:
+        rank = group.rank()
+        step = step_ctr[rank]
+        step_ctr[rank] += 1
+        with lock:
+            slots.setdefault(step, []).append(tensor.clone())
+        barrier.wait()
+        vals = slots[step]
+        if op == torch.distributed.ReduceOp.MAX:
+            reduced = vals[0]
+            for v in vals[1:]:
+                reduced = torch.maximum(reduced, v)
+        else:
+            reduced = sum(vals[1:], vals[0])
+        tensor.copy_(reduced)
+        barrier.wait()
+
+    monkeypatch.setattr(math_utils.dist, "all_reduce", _tp4_all_reduce)
+
+    ent_out: list[torch.Tensor | None] = [None] * 4
+    grad_shards: list[torch.Tensor | None] = [None] * 4
+    errors: list[BaseException] = []
+
+    def worker(rank: int) -> None:
+        try:
+            fake_pg = SimpleNamespace(rank=lambda r=rank: r)
+            shard_in = shards[rank].clone().requires_grad_(True)
+            orig = shard_in.detach().clone()
+            ent = math_utils.compute_entropy_from_logits(shard_in, fake_pg, vocab_size=true_vocab_tp4)
+            ent.backward(grad_out)
+            assert torch.equal(shard_in.detach(), orig)
+            ent_out[rank] = ent.detach()
+            grad_shards[rank] = shard_in.grad.clone()
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(r,)) for r in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors, f"TP=4 _VocabParallelEntropy errors: {errors}"
+
+    for r in range(4):
+        torch.testing.assert_close(ent_out[r], ref4_ent.detach(), rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(grad_shards[0], ref4_grad[:, :4], rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(grad_shards[1][:, :2], ref4_grad[:, 4:6], rtol=1e-5, atol=1e-5)
+    assert torch.equal(grad_shards[1][:, 2:], torch.zeros(rows, 2))
+    assert torch.equal(grad_shards[2], torch.zeros(rows, 4))
+    assert torch.equal(grad_shards[3], torch.zeros(rows, 4))
+
+
+def test_tinker_actor_resets_diagnostic_step_and_z_loss_uses_fp64(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """P2 regressions:
+    1) TinkerFullFTTrainRayActor resets diagnostic step counter on reset_to_base and load_tinker_state(load_optimizer=False).
+    2) _compute_logit_stability_stats accumulates z_loss_sums in float64 without float32 cancellation.
+    """
+    # 1. FP64 z_loss_sum accumulation accuracy: first chunk has huge lse^2 (~1e9), remaining chunks have small lse^2 (1.0)
+    _set_trivial_parallel_state()
+    n_small = 200
+    resp = 1 + n_small
+    total = resp + 1
+    vocab = 4
+    logits = torch.zeros((1, total, vocab), dtype=torch.float32)
+    # Row 0 (response token 0): logits = [3e4, 0, 0, 0] -> lse ~= 3e4 -> lse^2 ~= 9e8 (exceeds fp32 24-bit precision for +1.0)
+    logits[0, 0, 0] = 3e4
+    # Rows 1..200 (response tokens 1..200): logits = [0, 0, 0, 0] -> lse = ln(4), lse^2 = (ln 4)^2 ~= 1.921812
+    batch = {
+        "unconcat_tokens": [torch.zeros(total, dtype=torch.long)],
+        "target_tokens": [[0] * resp],
+        "total_lengths": [total],
+        "response_lengths": [resp],
+        "loss_masks": [torch.ones(resp)],
+        "sample_indices": [0],
+    }
+    z_sums, tok_counts, _ = tinker_losses._compute_logit_stability_stats(
+        _make_loss_args(log_probs_chunk_size=1), batch, logits
+    )
+    assert z_sums.dtype == torch.float64
+    expected_z = (3e4) ** 2 + n_small * (math.log(4.0) ** 2)
+    # In fp32, adding 1.92 to 9e8 rounds each addition to 0 (losing all 200 * 1.92 ~= 384.4)!
+    assert abs(float(z_sums[0].item()) - expected_z) < 1e-2
+    assert float(tok_counts[0].item()) == float(resp)
+
+    # 2. TinkerFullFTTrainRayActor calls reset_diagnostic_step on reset_to_base & load_tinker_state(load_optimizer=False)
+    megatron_mod = sys.modules.get("megatron")
+    megatron_is_stubbed = (
+        megatron_mod is not None and getattr(megatron_mod, "__spec__", None) is None
+    ) or (megatron_mod is None and importlib.util.find_spec("megatron") is None)
+    if megatron_is_stubbed:
+        stub_modules = {
+            "miles.backends.megatron_utils.actor": {"MegatronTrainRayActor": object},
+            "miles.backends.megatron_utils.checkpoint": {"load_checkpoint": lambda *a, **k: None},
+            "miles.backends.megatron_utils.checkpoint_request": {
+                "MegatronCkptLoadConfig": type(
+                    "MegatronCkptLoadConfig",
+                    (),
+                    {
+                        "__init__": lambda self, **kw: self.__dict__.update(kw),
+                        "apply": lambda self, _backend: importlib.import_module("contextlib").nullcontext(),
+                    },
+                )
+            },
+            "miles.backends.megatron_utils.hf_export": {"save_hf_model": lambda *a, **k: None},
+            "miles.backends.megatron_utils.model": {
+                "_zero_grads": lambda *a, **k: None,
+                "save": lambda *a, **k: None,
+            },
+            "miles.backends.megatron_utils.optimizer_utils": {
+                "ensure_hdo_state_initialized_on_cpu": lambda *a, **k: None,
+                "reset_optimizer_state": lambda *a, **k: None,
+                "non_stub_optimizers": lambda opt: [opt],
+            },
+            "miles.backends.training_utils.data.rollout": {"get_rollout_data": lambda *a, **k: (None, None)},
+            "miles.utils.argparse_utils": {"inplace_modify_args": lambda *a, **k: None},
+            "miles.utils.distributed_utils": {"get_gloo_group": lambda: None},
+            "miles.utils.ft_utils.indep_dp": {"IndepDPInfo": object},
+            "miles.utils.memory_utils": {"clear_memory": lambda: None},
+            "miles.utils.object_store": {"StoreObjectRef": object},
+            "miles.utils.tracking_utils.structured_log": {"with_logs": lambda fn: fn},
+            "miles.utils.workers.rpc.common.wire_types": {"Pickled": object},
+        }
+        for mod_name, attrs in stub_modules.items():
+            if mod_name not in sys.modules:
+                mod = types.ModuleType(mod_name)
+                for k, v in attrs.items():
+                    setattr(mod, k, v)
+                monkeypatch.setitem(sys.modules, mod_name, mod)
+            else:
+                for k, v in attrs.items():
+                    if not hasattr(sys.modules[mod_name], k):
+                        monkeypatch.setattr(sys.modules[mod_name], k, v, raising=False)
+
+    tinker_actor = importlib.import_module("miles.backends.megatron_utils.tinker_actor")
+    monkeypatch.setattr(tinker_actor, "reset_optimizer_state", lambda *a, **k: None)
+    monkeypatch.setattr(tinker_actor, "ensure_hdo_state_initialized_on_cpu", lambda *a, **k: None)
+    monkeypatch.setattr(tinker_actor, "load_checkpoint", lambda *a, **k: None)
+    monkeypatch.setattr(tinker_actor, "_zero_grads", lambda *a, **k: None)
+    monkeypatch.setattr(tinker_actor, "clear_memory", lambda: None)
+    monkeypatch.setattr(tinker_actor, "get_gloo_group", lambda: None)
+    monkeypatch.setattr(tinker_actor.dist, "get_rank", lambda *a, **k: 0)
+    monkeypatch.setattr(tinker_actor.dist, "barrier", lambda *a, **k: None)
+    monkeypatch.setattr(tinker_actor.dist, "broadcast_object_list", lambda *a, **k: None)
+    monkeypatch.setattr(
+        tinker_actor.ModelCompanionWeightVersionUtils, "bump_weight_version", staticmethod(lambda m: None)
+    )
+
+    class _DummyOpt:
+        pass
+
+    opt = _DummyOpt()
+    actor = tinker_actor.TinkerFullFTTrainRayActor.__new__(tinker_actor.TinkerFullFTTrainRayActor)
+    actor._heartbeat = SimpleNamespace(bump=lambda: None)
+    actor._base_ckpt_load_config = SimpleNamespace(load=str(tmp_path), ckpt_step=None)
+    actor.args = SimpleNamespace(
+        stream_optimizer_state_to_disk=False,
+        backend=SimpleNamespace(chunked_optimizer_state_offload=False),
+    )
+    actor.model = []
+    actor.optimizer = opt
+    actor.opt_param_scheduler = None
+    actor._enable_weight_backup = False
+    actor._sync_actor_weights_backup = lambda: None
+
+    # Advance step counter to 5, then reset_to_base() -> counter must reset to 0 (next step == 1)
+    for _ in range(5):
+        optim_diagnostics.next_diagnostic_step(opt)
+    actor.reset_to_base()
+    assert optim_diagnostics.next_diagnostic_step(opt) == 1
+
+    # Valid checkpoint dir for load_tinker_state
+    ckpt_dir = tmp_path / "ckpt"
+    (ckpt_dir / "torch_dist").mkdir(parents=True)
+    (ckpt_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "format": tinker_actor.TINKER_FULL_FT_TORCH_DIST_FORMAT,
+                "version": tinker_actor.TINKER_FULL_FT_MANIFEST_VERSION,
+                "step": 7,
+                "metadata": {"base_model": "m"},
+            }
+        )
+    )
+
+    # load_optimizer=False resets diagnostic step counter
+    for _ in range(4):
+        optim_diagnostics.next_diagnostic_step(opt)
+    actor.load_tinker_state(str(ckpt_dir), load_optimizer=False, expected_metadata={"base_model": "m"})
+    assert optim_diagnostics.next_diagnostic_step(opt) == 1
+
+    # load_optimizer=True preserves diagnostic step counter
+    assert optim_diagnostics.next_diagnostic_step(opt) == 2
+    actor.load_tinker_state(str(ckpt_dir), load_optimizer=True, expected_metadata={"base_model": "m"})
+    assert optim_diagnostics.next_diagnostic_step(opt) == 3

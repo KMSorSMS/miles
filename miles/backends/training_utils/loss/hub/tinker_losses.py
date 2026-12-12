@@ -252,12 +252,12 @@ def _compute_logit_stability_stats(
 
     num_datums = len(batch["total_lengths"])
     device = detached.device
-    z_loss_sums = torch.zeros(num_datums, dtype=torch.float32, device=device)
+    z_loss_sums = torch.zeros(num_datums, dtype=torch.float64, device=device)
     logit_tokens = torch.zeros(num_datums, dtype=torch.float32, device=device)
     logit_max_abs = torch.zeros(num_datums, dtype=torch.float32, device=device)
 
     for datum_idx, (row_ranges, _, _) in enumerate(layout):
-        datum_z_sum = torch.zeros((), dtype=torch.float32, device=device)
+        datum_z_sum = torch.zeros((), dtype=torch.float64, device=device)
         datum_max_abs = torch.zeros((), dtype=torch.float32, device=device)
         datum_count = 0
         for row_start, row_end in row_ranges:
@@ -288,7 +288,7 @@ def _compute_logit_stability_stats(
                 else:
                     global_lse = local_lse
 
-                datum_z_sum = datum_z_sum + global_lse.square().sum()
+                datum_z_sum = datum_z_sum + global_lse.to(torch.float64).square().sum()
 
         z_loss_sums[datum_idx] = datum_z_sum
         logit_tokens[datum_idx] = float(datum_count)

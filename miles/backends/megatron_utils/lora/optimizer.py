@@ -19,6 +19,7 @@ from megatron.core.optimizer.optimizer_config import OptimizerConfig
 from megatron.core.process_groups_config import ProcessGroupCollection
 
 from miles.backends.megatron_utils.optim_diagnostics import (
+    build_param_to_model_param_map,
     clip_metrics,
     compute_lora_ab_diagnostics,
     compute_params_norm,
@@ -122,9 +123,18 @@ class SlotOptimizer:
     only this slot's parameters and state: reloads cannot round other tenants'
     FP32 masters, and the parameter all-gather moves only this slot."""
 
-    def __init__(self, args: Namespace, model, slot: int, slot_params: list[torch.nn.Parameter]) -> None:
+    def __init__(
+        self,
+        args: Namespace,
+        model,
+        slot: int,
+        slot_params: list[torch.nn.Parameter],
+        *,
+        rank: int | None = None,
+    ) -> None:
         self.slot = slot
         self._slot_params = slot_params
+        self._lora_rank = int(rank) if rank is not None else None
         self._lora_ab_pairs = extract_lora_ab_pairs(model, {id(p) for p in slot_params})
         assert slot_params, f"adapter slot {slot} has no parameters; is this a multi-LoRA model?"
 
@@ -169,9 +179,11 @@ class SlotOptimizer:
     def _clip_and_step_only(self, clip_grad: float) -> dict:
         grads_for_norm = []
         slot_params = []
+        model_param_map: dict[int, torch.Tensor] = {}
         for child in self._inner.chained_optimizers:
             grads_for_norm += child.get_grads_for_grad_norm()
             slot_params += child.get_parameters()
+            model_param_map.update(build_param_to_model_param_map(child))
         slot_norm = get_grad_norm_fp32(grads_for_norm, grad_stats_parallel_group=None)
         # BF16 has no grad scaler; the all-reduced norm detects inf/nan on every rank
         if not math.isfinite(slot_norm):
@@ -183,7 +195,7 @@ class SlotOptimizer:
         metrics = clip_metrics(float(slot_norm), float(clip_grad))
         # Single world all-reduce matching get_grad_norm_fp32 above so ranks whose
         # _inner.chained_optimizers lengths differ (e.g. PP+MoE) never deadlock.
-        param_norm = compute_params_norm(slot_params, group=None)
+        param_norm = compute_params_norm(slot_params, group=None, model_param_map=model_param_map)
         if param_norm is not None:
             metrics["param_norm"] = param_norm
         return metrics
@@ -194,7 +206,14 @@ class SlotOptimizer:
         ab_pairs = getattr(
             self, "_lora_ab_pairs", ()
         )  # config-access-exempt: unit tests may construct SlotOptimizer via __new__ without _lora_ab_pairs
-        return compute_lora_ab_diagnostics(ab_pairs, include_spectral=(step == 1 or step % 50 == 0))
+        lora_rank = getattr(
+            self, "_lora_rank", None
+        )  # config-access-exempt: unit tests may construct SlotOptimizer via __new__ without _lora_rank
+        return compute_lora_ab_diagnostics(
+            ab_pairs,
+            include_spectral=(step == 1 or step % 50 == 0),
+            nominal_rank=lora_rank,
+        )
 
     def clip_and_step(self, clip_grad: float) -> dict:
         """-> {"grad_norm": x, ...} stepped, {"skipped_nonfinite": 1.0} dropped.

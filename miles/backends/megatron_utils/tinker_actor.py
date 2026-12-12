@@ -17,6 +17,7 @@ from miles.backends.megatron_utils.checkpoint import load_checkpoint
 from miles.backends.megatron_utils.checkpoint_request import MegatronCkptLoadConfig
 from miles.backends.megatron_utils.hf_export import save_hf_model
 from miles.backends.megatron_utils.model import _zero_grads, save
+from miles.backends.megatron_utils.optim_diagnostics import reset_diagnostic_step
 from miles.backends.megatron_utils.optimizer_utils import (
     ensure_hdo_state_initialized_on_cpu,
     reset_optimizer_state,
@@ -352,6 +353,7 @@ class TinkerFullFTTrainRayActor(MegatronTrainRayActor):
                     stream_optimizer_state_to_disk=self.args.stream_optimizer_state_to_disk,
                     chunked_optimizer_state_offload=self.args.backend.chunked_optimizer_state_offload,
                 )
+                reset_diagnostic_step(self.optimizer)
             else:
                 ensure_hdo_state_initialized_on_cpu(self.optimizer)
 
@@ -396,6 +398,7 @@ class TinkerFullFTTrainRayActor(MegatronTrainRayActor):
                 stream_optimizer_state_to_disk=self.args.stream_optimizer_state_to_disk,
                 chunked_optimizer_state_offload=self.args.backend.chunked_optimizer_state_offload,
             )
+            reset_diagnostic_step(self.optimizer)
 
         base_cfg = MegatronCkptLoadConfig(
             load=self._base_ckpt_load_config.load,

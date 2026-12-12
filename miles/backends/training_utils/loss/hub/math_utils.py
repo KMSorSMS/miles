@@ -513,40 +513,114 @@ class _ReplicatedLossAllGatherLastDim(torch.autograd.Function):
 class _VocabParallelEntropy(torch.autograd.Function):
 
     @staticmethod
-    def forward(ctx, vocab_parallel_logits: torch.Tensor, process_group: dist.ProcessGroup) -> torch.Tensor:
+    def forward(
+        ctx,
+        vocab_parallel_logits: torch.Tensor,
+        process_group: dist.ProcessGroup | None,
+        vocab_size: int | None = None,
+    ) -> torch.Tensor:
 
         @platforms.torch_compile(dynamic=True)
         def mul_reduce(a, b):
             return (a * b).sum(dim=-1, keepdim=True)
 
-        logits_max = vocab_parallel_logits.max(dim=-1, keepdim=True).values
-        dist.all_reduce(logits_max, op=dist.ReduceOp.MAX, group=process_group)
-        normalized_vocab_parallel_logits = vocab_parallel_logits - logits_max
-        normalized_exp_logits = normalized_vocab_parallel_logits.exp_()
-        normalized_sum_exp_logits = normalized_exp_logits.sum(dim=-1, keepdim=True)
-        dist.all_reduce(normalized_sum_exp_logits, group=process_group)
-        softmax_logits = normalized_exp_logits.div_(normalized_sum_exp_logits)
-        sum_softmax_times_logits = mul_reduce(softmax_logits, vocab_parallel_logits)
-        dist.all_reduce(sum_softmax_times_logits, group=process_group)
+        shard_size = vocab_parallel_logits.size(-1)
+        if vocab_size is None:
+            n_unpadded = shard_size
+        else:
+            if process_group is None:
+                tp_rank = 0
+            else:
+                rank_fn = getattr(
+                    process_group, "rank", None
+                )  # config-access-exempt: ProcessGroup and unit-test doubles expose .rank()
+                if callable(rank_fn):
+                    tp_rank = int(rank_fn())
+                elif dist.is_available() and dist.is_initialized():
+                    tp_rank = dist.get_rank(process_group)
+                else:
+                    tp_rank = 0
+            start = tp_rank * shard_size
+            n_unpadded = min(max(int(vocab_size) - start, 0), shard_size)
+
+        if n_unpadded > 0:
+            valid_logits = (
+                vocab_parallel_logits if n_unpadded == shard_size else vocab_parallel_logits[..., :n_unpadded]
+            )
+            logits_max = valid_logits.max(dim=-1, keepdim=True).values
+        else:
+            valid_logits = None
+            logits_max = torch.full(
+                (*vocab_parallel_logits.shape[:-1], 1),
+                float("-inf"),
+                dtype=vocab_parallel_logits.dtype,
+                device=vocab_parallel_logits.device,
+            )
+
+        if process_group is not None:
+            dist.all_reduce(logits_max, op=dist.ReduceOp.MAX, group=process_group)
+
+        if valid_logits is not None:
+            normalized_vocab_parallel_logits = valid_logits - logits_max
+            normalized_exp_logits = normalized_vocab_parallel_logits.exp_()
+            normalized_sum_exp_logits = normalized_exp_logits.sum(dim=-1, keepdim=True)
+        else:
+            normalized_exp_logits = vocab_parallel_logits.new_empty((*vocab_parallel_logits.shape[:-1], 0))
+            normalized_sum_exp_logits = torch.zeros(
+                (*vocab_parallel_logits.shape[:-1], 1),
+                dtype=vocab_parallel_logits.dtype,
+                device=vocab_parallel_logits.device,
+            )
+
+        if process_group is not None:
+            dist.all_reduce(normalized_sum_exp_logits, group=process_group)
+
+        if valid_logits is not None:
+            softmax_logits = normalized_exp_logits.div_(normalized_sum_exp_logits)
+            sum_softmax_times_logits = mul_reduce(softmax_logits, valid_logits)
+        else:
+            softmax_logits = normalized_exp_logits
+            sum_softmax_times_logits = torch.zeros(
+                (*vocab_parallel_logits.shape[:-1], 1),
+                dtype=vocab_parallel_logits.dtype,
+                device=vocab_parallel_logits.device,
+            )
+
+        if process_group is not None:
+            dist.all_reduce(sum_softmax_times_logits, group=process_group)
+
         entropy = logits_max + normalized_sum_exp_logits.log() - sum_softmax_times_logits
+        ctx.n_unpadded = n_unpadded
+        ctx.shard_size = shard_size
         ctx.save_for_backward(vocab_parallel_logits, softmax_logits, sum_softmax_times_logits)
         return entropy.squeeze(dim=-1)
 
     @staticmethod
-    def backward(ctx, grad_output: torch.Tensor) -> torch.Tensor:
+    def backward(ctx, grad_output: torch.Tensor):
         vocab_parallel_logits, softmax_logits, sum_softmax_times_logits = ctx.saved_tensors
-        # reuse softmax_logits as grad
-        vocab_parallel_logits.sub_(sum_softmax_times_logits)
-        softmax_logits.mul_(vocab_parallel_logits)
-        softmax_logits.mul_(grad_output.unsqueeze(dim=-1))
-        # recover vocab_parallel_logits
-        vocab_parallel_logits.add_(sum_softmax_times_logits)
-        softmax_logits.mul_(-1)
-        return softmax_logits, None
+        n_unpadded = ctx.n_unpadded
+        shard_size = ctx.shard_size
+        if n_unpadded == 0:
+            return torch.zeros_like(vocab_parallel_logits), None, None
+
+        valid_logits = (
+            vocab_parallel_logits if n_unpadded == shard_size else vocab_parallel_logits[..., :n_unpadded]
+        )
+        valid_grad = softmax_logits * (sum_softmax_times_logits - valid_logits) * grad_output.unsqueeze(dim=-1)
+        if n_unpadded == shard_size:
+            return valid_grad, None, None
+
+        grad_input = torch.zeros_like(vocab_parallel_logits)
+        grad_input[..., :n_unpadded] = valid_grad
+        return grad_input, None, None
 
 
-def compute_entropy_from_logits(logits: torch.Tensor, process_group) -> torch.Tensor:
-    return _VocabParallelEntropy.apply(logits, process_group)
+def compute_entropy_from_logits(
+    logits: torch.Tensor,
+    process_group,
+    vocab_size: int | None = None,
+) -> torch.Tensor:
+    return _VocabParallelEntropy.apply(logits, process_group, vocab_size)
 
 
 def get_grpo_returns(
@@ -1088,9 +1162,13 @@ def calculate_log_probs_and_entropy(
 
     def compute_entropy(logits_chunk: torch.Tensor) -> torch.Tensor:
         if entropy_requires_grad:
-            return compute_entropy_from_logits(_upcast_chunk_to_fp32(logits_chunk, temperature), tp_group)
+            return compute_entropy_from_logits(
+                _upcast_chunk_to_fp32(logits_chunk, temperature), tp_group, vocab_size=vocab_size
+            )
         with torch.no_grad():
-            return compute_entropy_from_logits(_upcast_chunk_to_fp32(logits_chunk.detach(), temperature), tp_group)
+            return compute_entropy_from_logits(
+                _upcast_chunk_to_fp32(logits_chunk.detach(), temperature), tp_group, vocab_size=vocab_size
+            )
 
     if logits.size(0) != 0:
         if chunk_size > 0:

@@ -52,7 +52,7 @@ def load_slot(
     seed: int | None = None,
 ) -> SlotOptimizer:
     adapter_slots.init(slot, rank, alpha, seed=seed)
-    slot_optimizer = SlotOptimizer(args, model, slot, adapter_slots.slot_parameters(slot))
+    slot_optimizer = SlotOptimizer(args, model, slot, adapter_slots.slot_parameters(slot), rank=rank)
     slot_optimizer.zero_grads()
     return slot_optimizer
 
