@@ -472,7 +472,10 @@ class TinkerService:
             if "error" in outcome:
                 outcomes.append(outcome)
             else:
-                if (record := self.models.get(model_queue.model_id)) is not None:
+                if (
+                    (record := self.models.get(model_queue.model_id)) is not None
+                    and not outcome.get("skipped_nonfinite")
+                ):
                     record.optim_step += 1
                 outcomes.append({"op": "optim_step", "metrics": {key: float(value) for key, value in outcome.items()}})
         return outcomes

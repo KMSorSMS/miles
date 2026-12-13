@@ -145,6 +145,8 @@ class TestHybridDeviceOptimizerReset:
             param_groups=[{"step": 5, "params": [p_cpu, p_gpu]}],
             state={p_cpu: {"exp_avg": torch.ones(2)}},
             sub_optimizers=[child_cpu, child_gpu],
+            cpu_copy_map_grad={p_cpu: torch.ones(2)},
+            _cpu_optimizer_map_data_event={child_cpu: object()},
         )
 
         class _Member:
@@ -167,7 +169,65 @@ class TestHybridDeviceOptimizerReset:
         )
         assert not hybrid_inner.state
         assert not child_cpu.state and not child_gpu.state
+        assert not hybrid_inner.cpu_copy_map_grad
+        assert not hybrid_inner._cpu_optimizer_map_data_event
         assert p_cpu.grad is None and p_cpu.decoupled_grad is None
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="HybridDeviceOptimizer requires CUDA")
+    def test_reset_optimizer_state_allows_subsequent_real_hdo_step_and_master_param(self) -> None:
+        from megatron.core.optimizer import CPUAdam
+        from megatron.core.optimizer.cpu_offloading.hybrid_optimizer import HybridDeviceOptimizer
+        from megatron.core.optimizer.optimizer import ChainedOptimizer
+        from miles.backends.megatron_utils import optimizer_utils
+
+        param = torch.nn.Parameter(torch.randn(8, dtype=torch.bfloat16, device="cuda"))
+        hdo = HybridDeviceOptimizer(
+            [{"params": [param]}],
+            offload_fraction=1.0,
+            cpu_optimizer_cls=CPUAdam,
+            gpu_optimizer_cls=CPUAdam,
+            param_update_in_fp32=True,
+            lr=1e-2,
+            weight_decay=0.0,
+            betas=(0.9, 0.999),
+            eps=1e-8,
+            bias_correction=True,
+            fused=True,
+        )
+
+        class _Member:
+            is_stub_optimizer = False
+            optimizer = hdo
+            init_state_fn = None
+            config = None
+
+            def zero_grad(self, set_to_none: bool = True) -> None:
+                hdo.zero_grad(set_to_none=set_to_none)
+
+        chained = ChainedOptimizer.__new__(ChainedOptimizer)
+        chained.chained_optimizers = [_Member()]
+        chained.config = SimpleNamespace(offload_optimizer_states=False, fp16=False)
+
+        # First step populates HDO cpu_copy_map_grad and state["master_param"].
+        param.decoupled_grad = torch.ones(8, dtype=torch.float32, device="cuda")
+        hdo.step()
+        assert "master_param" in hdo.state[param]
+
+        # Reset must clear cpu_copy_map_grad alongside child.zero_grad(set_to_none=True).
+        optimizer_utils.reset_optimizer_state(
+            chained, stream_optimizer_state_to_disk=False, chunked_optimizer_state_offload=False
+        )
+        assert not hdo.cpu_copy_map_grad
+        assert not hdo.state
+
+        # Second step after reset must still update weights and repopulate master_param.
+        before = param.detach().clone()
+        param.decoupled_grad = torch.ones(8, dtype=torch.float32, device="cuda")
+        hdo.step()
+        assert (param - before).abs().max().item() > 0.0
+        assert "master_param" in hdo.state[param]
+        assert "exp_avg" in hdo.state[param]
+        assert "exp_avg_sq" in hdo.state[param]
 
 
 class TestFullFTOptimStep:
@@ -381,3 +441,83 @@ def test_ensure_hdo_state_initialized_on_cpu() -> None:
     assert inner.state[p_shard]["exp_avg_sq"].device.type == "cpu"
     assert inner.state[p_shard]["master_param"].dtype == torch.int16
     assert inner.state[p_shard]["master_param"].device.type == "cpu"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="HybridDeviceOptimizer requires CUDA")
+def test_hdo_pre_step_adam_g2v_ratio_and_never_stepped_state_init() -> None:
+    """Verify real CUDA HybridDeviceOptimizer fixes:
+    1. ensure_hdo_state_initialized_on_cpu populates zeroed states + exact master_param before step 0
+       so never-stepped save_tinker_state has master_param and zeroed moments (no KeyError).
+    2. compute_pre_step_adam_g2v_ratio resolves gradients via inner_param_to_orig_param and returns
+       a finite positive float (instead of None) on CPU-offloaded HDO parameters.
+    3. set_diagnostic_step restores exact cadence across checkpoint resume.
+    """
+    from megatron.core.optimizer import CPUAdam
+    from megatron.core.optimizer.cpu_offloading.hybrid_optimizer import HybridDeviceOptimizer
+    from megatron.core.optimizer.optimizer import ChainedOptimizer
+    from miles.backends.megatron_utils.optim_diagnostics import (
+        compute_pre_step_adam_g2v_ratio,
+        next_diagnostic_step,
+        set_diagnostic_step,
+    )
+    from miles.backends.megatron_utils.optimizer_utils import ensure_hdo_state_initialized_on_cpu
+
+    param = torch.nn.Parameter(torch.randn(16, dtype=torch.bfloat16, device="cuda"))
+    hdo = HybridDeviceOptimizer(
+        [{"params": [param]}],
+        offload_fraction=1.0,
+        cpu_optimizer_cls=CPUAdam,
+        gpu_optimizer_cls=CPUAdam,
+        param_update_in_fp32=True,
+        lr=1e-2,
+        weight_decay=0.0,
+        betas=(0.9, 0.999),
+        eps=1e-8,
+        bias_correction=True,
+        fused=True,
+    )
+
+    sub_opt = SimpleNamespace(
+        is_stub_optimizer=False,
+        optimizer=hdo,
+        config=SimpleNamespace(
+            exp_avg_dtype=torch.float32,
+            exp_avg_sq_dtype=torch.float32,
+            use_precision_aware_optimizer_no_fp8_or_ds_fp8=True,
+            store_param_remainders=False,
+            bf16=True,
+            main_params_dtype=torch.float32,
+        ),
+        use_decoupled_grad=True,
+        grad_stats_parallel_group=None,
+    )
+    chained = ChainedOptimizer.__new__(ChainedOptimizer)
+    chained.chained_optimizers = [sub_opt]
+
+    # 1. Never-stepped HDO state init must populate master_param & zero moments on CPU without KeyError.
+    assert len(hdo.state) == 0
+    ensure_hdo_state_initialized_on_cpu(chained)
+    assert param in hdo.state
+    assert "master_param" in hdo.state[param]
+    assert hdo.state[param]["master_param"].device.type == "cpu"
+    assert torch.count_nonzero(hdo.state[param]["exp_avg"]) == 0
+    assert torch.count_nonzero(hdo.state[param]["exp_avg_sq"]) == 0
+
+    # 2. Take one real HDO step so child CPUAdam has prev_step=1 & exp_avg_sq > 0;
+    #    then set new decoupled_grad on GPU param WITHOUT calling step() and check pre-step g2v ratio.
+    hdo.state.clear()
+    param.decoupled_grad = torch.full((16,), 0.5, dtype=torch.float32, device="cuda")
+    hdo.step()
+
+    param.decoupled_grad = torch.full((16,), 1.0, dtype=torch.float32, device="cuda")
+    # Ensure child CPU param has no stale grad copied yet (true pre-step condition)
+    for child in hdo.sub_optimizers:
+        child.zero_grad(set_to_none=True)
+    g2v = compute_pre_step_adam_g2v_ratio([sub_opt])
+    assert g2v is not None and g2v > 0.0, f"Expected finite positive g2v under HDO, got {g2v!r}"
+    # With v_hat_{t-1} = 0.5^2 = 0.25 -> sqrt(v_hat) = 0.5, g_t = 1.0 -> g/sqrt(v_hat) ≈ 2.0
+    assert abs(g2v - 2.0) < 0.05, f"Expected g2v ≈ 2.0, got {g2v}"
+
+    # 3. set_diagnostic_step restores exact 10-step cadence across checkpoint resume
+    set_diagnostic_step(chained, 9)
+    assert next_diagnostic_step(chained) == 10

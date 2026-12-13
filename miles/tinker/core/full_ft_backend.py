@@ -80,7 +80,7 @@ class FullFTGatewayBackend:
             return
         async with self.sampler_gate.exclusive(
             drain_timeout_s=self.config.sampler_drain_timeout_s,
-            on_drain_timeout=on_drain_timeout,
+            on_drain_timeout=on_drain_timeout or self.abort_inflight_samples,
         ):
             await self.runtime.ensure_gpu_owner("training")
 

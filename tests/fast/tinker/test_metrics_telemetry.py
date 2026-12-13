@@ -1931,12 +1931,15 @@ def test_tinker_actor_resets_diagnostic_step_and_z_loss_uses_fp64(
     actor._base_ckpt_load_config = SimpleNamespace(load=str(tmp_path), ckpt_step=None)
     actor.args = SimpleNamespace(
         stream_optimizer_state_to_disk=False,
-        backend=SimpleNamespace(chunked_optimizer_state_offload=False),
+        backend=SimpleNamespace(
+            chunked_optimizer_state_offload=False,
+            mutable=importlib.import_module("contextlib").nullcontext,
+        ),
     )
     actor.model = []
     actor.optimizer = opt
     actor.opt_param_scheduler = None
-    actor._enable_weight_backup = False
+    monkeypatch.setattr(tinker_actor.TinkerFullFTTrainRayActor, "_enable_weight_backup", False, raising=False)
     actor._sync_actor_weights_backup = lambda: None
 
     # Advance step counter to 5, then reset_to_base() -> counter must reset to 0 (next step == 1)
@@ -1965,7 +1968,7 @@ def test_tinker_actor_resets_diagnostic_step_and_z_loss_uses_fp64(
     actor.load_tinker_state(str(ckpt_dir), load_optimizer=False, expected_metadata={"base_model": "m"})
     assert optim_diagnostics.next_diagnostic_step(opt) == 1
 
-    # load_optimizer=True preserves diagnostic step counter
+    # load_optimizer=True restores diagnostic step counter from checkpoint manifest step (=7)
     assert optim_diagnostics.next_diagnostic_step(opt) == 2
     actor.load_tinker_state(str(ckpt_dir), load_optimizer=True, expected_metadata={"base_model": "m"})
-    assert optim_diagnostics.next_diagnostic_step(opt) == 3
+    assert optim_diagnostics.next_diagnostic_step(opt) == 8

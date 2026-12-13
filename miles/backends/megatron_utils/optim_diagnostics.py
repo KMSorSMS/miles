@@ -42,6 +42,15 @@ def reset_diagnostic_step(owner: object) -> None:
         _FALLBACK_STEP_COUNTERS.pop(id(owner), None)
 
 
+def set_diagnostic_step(owner: object, step: int) -> None:
+    """Restore the diagnostic step counter bound to ``owner`` (e.g. after checkpoint load)."""
+    val = max(0, int(step))
+    try:
+        _STEP_COUNTERS[owner] = val
+    except TypeError:
+        _FALLBACK_STEP_COUNTERS[id(owner)] = val
+
+
 def clip_metrics(grad_norm: float, clip_grad: float) -> dict[str, float]:
     """Zero-FLOP gradient clipping diagnostics derived from pre-clip norm and threshold."""
     pre_norm = float(grad_norm)
@@ -474,6 +483,12 @@ def compute_pre_step_adam_g2v_ratio(sub_optimizers: Sequence[object]) -> float |
             )  # config-access-exempt: Megatron stub optimizers set is_stub_optimizer=True
         )
         model_param_map = {} if is_stub else build_param_to_model_param_map(sub_opt)
+        outer_inner = getattr(
+            sub_opt, "optimizer", None
+        )  # config-access-exempt: Megatron optimizer wrappers expose .optimizer
+        inner_to_orig = getattr(
+            outer_inner, "inner_param_to_orig_param", None
+        )  # config-access-exempt: HybridDeviceOptimizer maps CPU/GPU child params back to orig sharded params holding decoupled_grad
         seen_ids: set[int] = set()
         inner_opts = () if is_stub else _iter_inner_adam_optimizers(sub_opt)
 
@@ -501,7 +516,10 @@ def compute_pre_step_adam_g2v_ratio(sub_optimizers: Sequence[object]) -> float |
                 for param in params:
                     if not isinstance(param, torch.Tensor) or id(param) in seen_ids:
                         continue
-                    if _is_duplicate_param(param, model_param_map):
+                    orig_param = (
+                        inner_to_orig.get(param, param) if isinstance(inner_to_orig, dict) else param
+                    )
+                    if _is_duplicate_param(orig_param, model_param_map):
                         continue
                     st = state_dict.get(param)
                     if not isinstance(st, dict):
@@ -513,6 +531,8 @@ def compute_pre_step_adam_g2v_ratio(sub_optimizers: Sequence[object]) -> float |
                     if not isinstance(exp_avg_sq, torch.Tensor) or exp_avg_sq.numel() == 0:
                         continue
                     grad = _get_param_grad(sub_opt, param)
+                    if grad is None and orig_param is not param:
+                        grad = _get_param_grad(sub_opt, orig_param)
                     if grad is None or grad.numel() != exp_avg_sq.numel():
                         continue
                     seen_ids.add(id(param))

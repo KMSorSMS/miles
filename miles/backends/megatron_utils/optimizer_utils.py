@@ -58,6 +58,24 @@ def reset_optimizer_state(
                 for param_group in child.param_groups:
                     param_group.pop("step", None)
                 child.zero_grad(set_to_none=True)
+            # Under --overlap-cpu-optimizer-d2h-h2d, synchronize CUDA before
+            # releasing pinned CPU grad buffers or pending D2H events.
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            # HybridDeviceOptimizer._set_sub_optimizer_grads() only assigns
+            # ``param.grad = self.cpu_copy_map_grad[param]`` on a cache miss;
+            # detaching child grads above without clearing this map causes all
+            # subsequent CPUAdam steps to see ``param.grad is None`` and no-op.
+            cpu_copy_map_grad = getattr(
+                inner, "cpu_copy_map_grad", None
+            )  # config-access-exempt: HybridDeviceOptimizer caches pinned CPU grad buffers per child param
+            if cpu_copy_map_grad is not None:
+                cpu_copy_map_grad.clear()
+            cpu_opt_events = getattr(
+                inner, "_cpu_optimizer_map_data_event", None
+            )  # config-access-exempt: HybridDeviceOptimizer caches pending D2H CUDA events per CPU sub-optimizer
+            if cpu_opt_events is not None:
+                cpu_opt_events.clear()
         elif sub_opt.init_state_fn is not None and not USING_PYTORCH_OPTIMIZER:
             sub_opt.init_state_fn(inner, sub_opt.config)
 
@@ -90,6 +108,16 @@ def _check_optimizer_state_empty(optimizer: MegatronOptimizer, *, using_pytorch_
 
         if sub_optimizers is not None:
             assert not inner.state
+            cpu_copy_map_grad = getattr(
+                inner, "cpu_copy_map_grad", None
+            )  # config-access-exempt: HybridDeviceOptimizer caches pinned CPU grad buffers per child param
+            if cpu_copy_map_grad is not None:
+                assert not cpu_copy_map_grad
+            cpu_opt_events = getattr(
+                inner, "_cpu_optimizer_map_data_event", None
+            )  # config-access-exempt: HybridDeviceOptimizer caches pending D2H CUDA events per CPU sub-optimizer
+            if cpu_opt_events is not None:
+                assert not cpu_opt_events
             for child in sub_optimizers:
                 assert not child.state
                 for param_group in child.param_groups:
@@ -102,8 +130,11 @@ def _check_optimizer_state_empty(optimizer: MegatronOptimizer, *, using_pytorch_
         else:
             checked_non_hybrid_optimizers += 1
             for state in inner.state.values():
-                checked_state_keys |= set(state)
-                for value in state.values():
+                for key, value in state.items():
+                    if key == "master_param":
+                        # Precision-aware GPU FusedAdam stores master weights here; non-zero by design.
+                        continue
+                    checked_state_keys.add(key)
                     if isinstance(value, torch.Tensor):
                         assert torch.count_nonzero(value) == 0
                     else:
@@ -117,14 +148,19 @@ def _check_optimizer_state_empty(optimizer: MegatronOptimizer, *, using_pytorch_
 
 
 def ensure_hdo_state_initialized_on_cpu(optimizer: MegatronOptimizer) -> None:
-    """Pre-allocate empty HybridDeviceOptimizer states on CPU before checkpoint load.
+    """Populate zeroed HybridDeviceOptimizer states before checkpoint load or save.
 
-    Megatron's ``DistributedOptimizer.load_state_dict()`` allocates throwaway dummy
-    state tensors on CUDA when ``len(inner.state) == 0`` (and ``low_memory_resume``
-    is False), which spikes GPU HBM by ~54 GB on 27B TP=4 and OOMs even when
-    ``--optimizer-cpu-offload`` is active. Pre-populating matching shapes/dtypes on
-    CPU keeps the entire ``load_checkpoint`` path off GPU HBM while letting HDO's
-    ``post_load_state_dict_hook`` restore CPU/GPU sub-optimizers cleanly.
+    Serves two safety invariants for ``HybridDeviceOptimizer``:
+      1. Before ``load_checkpoint``, Megatron's ``DistributedOptimizer.load_state_dict()``
+         allocates throwaway dummy state tensors on CUDA when ``len(inner.state) == 0``,
+         which spikes GPU HBM by ~54 GB on 27B TP=4 and OOMs even with CPU offload.
+      2. Before ``save_checkpoint``, if no ``optim_step`` has run yet (e.g. skipped step 0
+         or post-reset save), Megatron raises ``KeyError: 'master_param'`` when
+         ``inner.state`` is empty.
+
+    Uses ``torch.zeros`` on each master parameter's native device, sets ``step=0``, and
+    reuses ``inner.param_to_inner_param[param]`` as ``master_param`` when compatible so
+    it avoids redundant +27 GB CPU allocations and preserves exact master weights.
     """
     from megatron.core.optimizer.cpu_offloading.hybrid_optimizer import HybridDeviceOptimizer
 
@@ -132,30 +168,52 @@ def ensure_hdo_state_initialized_on_cpu(optimizer: MegatronOptimizer) -> None:
         inner = sub_opt.optimizer
         if not isinstance(inner, HybridDeviceOptimizer) or len(inner.state) > 0:
             continue
-        gbuf_ranges = getattr(
-            sub_opt, "gbuf_ranges", None
-        )  # config-access-exempt: DistributedOptimizer exposes gbuf_ranges while other wrappers may not
-        param_group_index_map = getattr(
-            sub_opt, "model_param_group_index_map", None
-        )  # config-access-exempt: DistributedOptimizer exposes model_param_group_index_map
-        if gbuf_ranges is None or param_group_index_map is None:
-            continue
 
         cfg = sub_opt.config
-        for gbuf_range_maps in gbuf_ranges:
-            for gbuf_range_map_for_all_buckets in gbuf_range_maps.values():
-                for gbuf_range_map in gbuf_range_map_for_all_buckets:
-                    for model_param, param_range_map in gbuf_range_map["param_map"].items():
-                        group_index, group_order = param_group_index_map[model_param]
-                        sharded_param = inner.param_groups[group_index]["params"][group_order]
-                        numel = len(param_range_map["gbuf_world"])
-                        tensors = {
-                            "exp_avg": torch.empty((numel,), dtype=cfg.exp_avg_dtype, device="cpu"),
-                            "exp_avg_sq": torch.empty((numel,), dtype=cfg.exp_avg_sq_dtype, device="cpu"),
-                        }
-                        if cfg.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
-                            master_dtype = (
-                                torch.int16 if (cfg.store_param_remainders and cfg.bf16) else cfg.main_params_dtype
-                            )
-                            tensors["master_param"] = torch.empty((numel,), dtype=master_dtype, device="cpu")
-                        inner.state[sharded_param] = tensors
+        param_to_inner = getattr(
+            inner, "param_to_inner_param", None
+        )  # config-access-exempt: HybridDeviceOptimizer maps orig params to inner CPU/GPU master params
+        use_prec_aware = bool(
+            getattr(
+                cfg, "use_precision_aware_optimizer_no_fp8_or_ds_fp8", False
+            )  # config-access-exempt: OptimizerConfig exposes precision-aware flag
+        )
+        store_rem = bool(
+            getattr(cfg, "store_param_remainders", False)  # config-access-exempt: OptimizerConfig flag
+        )
+        is_bf16 = bool(
+            getattr(cfg, "bf16", False)  # config-access-exempt: OptimizerConfig flag
+        )
+        main_params_dtype = getattr(
+            cfg, "main_params_dtype", torch.float32
+        )  # config-access-exempt: OptimizerConfig dtype
+        exp_avg_dtype = getattr(
+            cfg, "exp_avg_dtype", torch.float32
+        )  # config-access-exempt: OptimizerConfig dtype
+        exp_avg_sq_dtype = getattr(
+            cfg, "exp_avg_sq_dtype", torch.float32
+        )  # config-access-exempt: OptimizerConfig dtype
+
+        for pgroup in inner.param_groups:
+            for sharded_param in pgroup.get("params", ()):
+                if not isinstance(sharded_param, torch.Tensor):
+                    continue
+                master = (
+                    param_to_inner.get(sharded_param, sharded_param)
+                    if isinstance(param_to_inner, dict)
+                    else sharded_param
+                )
+                target_dev = master.device
+                numel = master.numel()
+                tensors: dict[str, torch.Tensor] = {
+                    "step": torch.tensor(0.0),
+                    "exp_avg": torch.zeros((numel,), dtype=exp_avg_dtype, device=target_dev),
+                    "exp_avg_sq": torch.zeros((numel,), dtype=exp_avg_sq_dtype, device=target_dev),
+                }
+                if use_prec_aware:
+                    master_dtype = torch.int16 if (store_rem and is_bf16) else main_params_dtype
+                    if master.dtype == master_dtype:
+                        tensors["master_param"] = master.detach().reshape(-1)
+                    else:
+                        tensors["master_param"] = torch.zeros((numel,), dtype=master_dtype, device=target_dev)
+                inner.state[sharded_param] = tensors

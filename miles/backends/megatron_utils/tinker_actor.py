@@ -17,7 +17,7 @@ from miles.backends.megatron_utils.checkpoint import load_checkpoint
 from miles.backends.megatron_utils.checkpoint_request import MegatronCkptLoadConfig
 from miles.backends.megatron_utils.hf_export import save_hf_model
 from miles.backends.megatron_utils.model import _zero_grads, save
-from miles.backends.megatron_utils.optim_diagnostics import reset_diagnostic_step
+from miles.backends.megatron_utils.optim_diagnostics import reset_diagnostic_step, set_diagnostic_step
 from miles.backends.megatron_utils.optimizer_utils import (
     ensure_hdo_state_initialized_on_cpu,
     reset_optimizer_state,
@@ -234,6 +234,9 @@ class TinkerFullFTTrainRayActor(MegatronTrainRayActor):
             torch_dist_dir.mkdir(parents=True, exist_ok=True)
         dist.barrier(group=group)
 
+        if self.optimizer is not None:
+            ensure_hdo_state_initialized_on_cpu(self.optimizer)
+
         save_iteration = max(self._save_step_counter, 1)
         overrides = {
             "save": str(torch_dist_dir),
@@ -241,6 +244,7 @@ class TinkerFullFTTrainRayActor(MegatronTrainRayActor):
             "no_save_rng": True,
             "async_save": False,
         }
+        local_exc: BaseException | None = None
         try:
             with self.args.backend.mutable(), inplace_modify_args(self.args.backend, overrides):
                 save(
@@ -252,10 +256,22 @@ class TinkerFullFTTrainRayActor(MegatronTrainRayActor):
                     adapter_slots=None,
                     schedule_first_rollout=None,
                 )
-        except BaseException:
+        except BaseException as exc:
+            local_exc = exc
+
+        gathered_errs: list[str | None] = [None] * dist.get_world_size(group=group)
+        dist.all_gather_object(
+            gathered_errs,
+            f"rank {dist.get_rank()}: {type(local_exc).__name__}: {local_exc}" if local_exc is not None else None,
+            group=group,
+        )
+        if any(err is not None for err in gathered_errs):
             if dist.get_rank() == 0:
                 shutil.rmtree(staging_dir, ignore_errors=True)
-            raise
+            if local_exc is not None:
+                raise local_exc
+            first_err = next(err for err in gathered_errs if err is not None)
+            raise RuntimeError(f"save_tinker_state failed on peer rank ({first_err})")
 
         dist.barrier(group=group)
         result = None
@@ -380,6 +396,8 @@ class TinkerFullFTTrainRayActor(MegatronTrainRayActor):
         _zero_grads(self.model, self.optimizer, disable_optimizer=self.optimizer is None)
         self._has_accumulated_grads = False
         self._save_step_counter = int(manifest.get("step", 0))
+        if self.optimizer is not None and load_optimizer:
+            set_diagnostic_step(self.optimizer, self._save_step_counter)
         ModelCompanionWeightVersionUtils.bump_weight_version(self.model)
         self._sync_actor_weights_backup()
         clear_memory()
