@@ -994,7 +994,7 @@ def compute_lora_ab_diagnostics(
     dist_active = dist.is_available() and dist.is_initialized()
     _, tp_size, tp_group = _get_parallel_group_info("tp")
     _, pp_size, pp_group = _get_parallel_group_info("pp")
-    _, ep_size, ep_group = _get_parallel_group_info("ep")
+    ep_rank, ep_size, ep_group = _get_parallel_group_info("ep")
     _, etp_size, etp_group = _get_parallel_group_info("etp")
 
     reduce_tp = tp_size > 1 and (dist_active or tp_group is not None)
@@ -1097,6 +1097,18 @@ def compute_lora_ab_diagnostics(
                 )  # config-access-exempt: Megatron marks routed expert params with allreduce=False
                 is False
             )
+            is_ep_replicated = (
+                getattr(
+                    a_param, "_lora_grad_sum_group", None
+                )  # config-access-exempt: Miles-native LoRA tags EP-replicated factors with _lora_grad_sum_group
+                == "ep"
+                or getattr(
+                    b_param, "_lora_grad_sum_group", None
+                )  # config-access-exempt: Miles-native LoRA tags EP-replicated factors with _lora_grad_sum_group
+                == "ep"
+            )
+            if is_expert and is_ep_replicated and ep_size > 1 and ep_rank > 0:
+                continue
             spectral = _lora_pair_effective_and_stable_rank(
                 a_param,
                 b_param,

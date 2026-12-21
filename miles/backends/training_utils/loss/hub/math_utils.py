@@ -615,6 +615,88 @@ class _VocabParallelEntropy(torch.autograd.Function):
         return grad_input, None, None
 
 
+@torch.no_grad()
+def compute_entropy_and_logit_stats_from_logits(
+    vocab_parallel_logits: torch.Tensor,
+    process_group: dist.ProcessGroup | None,
+    vocab_size: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute exact TP-aware ``(entropy, global_lse, local_max_abs)`` in a single FP32 pass.
+
+    Reuses the exact ``logits_max`` and ``normalized_sum_exp_logits`` all-reduces already
+    required for Shannon entropy so callers do not pay for a second full-vocab FP32 sweep
+    and 2x redundant per-chunk TP all-reduces to obtain ``z_loss`` / ``logit_max_abs``.
+    """
+    shard_size = vocab_parallel_logits.size(-1)
+    if vocab_size is None:
+        n_unpadded = shard_size
+    else:
+        if process_group is None:
+            tp_rank = 0
+        else:
+            rank_fn = getattr(
+                process_group, "rank", None
+            )  # config-access-exempt: ProcessGroup and unit-test doubles expose .rank()
+            if callable(rank_fn):
+                tp_rank = int(rank_fn())
+            elif dist.is_available() and dist.is_initialized():
+                tp_rank = dist.get_rank(process_group)
+            else:
+                tp_rank = 0
+        start = tp_rank * shard_size
+        n_unpadded = min(max(int(vocab_size) - start, 0), shard_size)
+
+    if n_unpadded > 0:
+        valid_logits = (
+            vocab_parallel_logits if n_unpadded == shard_size else vocab_parallel_logits[..., :n_unpadded]
+        )
+        logits_max = valid_logits.max(dim=-1, keepdim=True).values
+        local_max_abs = valid_logits.abs().amax() if valid_logits.numel() > 0 else vocab_parallel_logits.new_zeros((), dtype=torch.float32)
+    else:
+        valid_logits = None
+        logits_max = torch.full(
+            (*vocab_parallel_logits.shape[:-1], 1),
+            float("-inf"),
+            dtype=vocab_parallel_logits.dtype,
+            device=vocab_parallel_logits.device,
+        )
+        local_max_abs = vocab_parallel_logits.new_zeros((), dtype=torch.float32)
+
+    if process_group is not None:
+        dist.all_reduce(logits_max, op=dist.ReduceOp.MAX, group=process_group)
+
+    if valid_logits is not None:
+        normalized_exp_logits = (valid_logits - logits_max).exp_()
+        normalized_sum_exp_logits = normalized_exp_logits.sum(dim=-1, keepdim=True)
+    else:
+        normalized_exp_logits = vocab_parallel_logits.new_empty((*vocab_parallel_logits.shape[:-1], 0))
+        normalized_sum_exp_logits = torch.zeros(
+            (*vocab_parallel_logits.shape[:-1], 1),
+            dtype=vocab_parallel_logits.dtype,
+            device=vocab_parallel_logits.device,
+        )
+
+    if process_group is not None:
+        dist.all_reduce(normalized_sum_exp_logits, group=process_group)
+
+    if valid_logits is not None:
+        softmax_logits = normalized_exp_logits.div_(normalized_sum_exp_logits)
+        sum_softmax_times_logits = (softmax_logits * valid_logits).sum(dim=-1, keepdim=True)
+    else:
+        sum_softmax_times_logits = torch.zeros(
+            (*vocab_parallel_logits.shape[:-1], 1),
+            dtype=vocab_parallel_logits.dtype,
+            device=vocab_parallel_logits.device,
+        )
+
+    if process_group is not None:
+        dist.all_reduce(sum_softmax_times_logits, group=process_group)
+
+    global_lse = logits_max + normalized_sum_exp_logits.log()
+    entropy = global_lse - sum_softmax_times_logits
+    return entropy.squeeze(dim=-1), global_lse.squeeze(dim=-1), local_max_abs.to(torch.float32)
+
+
 def compute_entropy_from_logits(
     logits: torch.Tensor,
     process_group,
@@ -1143,6 +1225,7 @@ def calculate_log_probs_and_entropy(
     sampling_mask: torch.Tensor | None = None,
     temperature: float = 1.0,
     debug_unified_grad_fused_logprob: bool = False,
+    return_logit_stats: bool = False,
 ):
     if true_on_policy:
         assert temperature == 1.0, "true-on-policy scales logits in _iter_response_chunks"
@@ -1159,12 +1242,26 @@ def calculate_log_probs_and_entropy(
 
     logits = logits.contiguous()
     entropy = None
+    fuse_stats = bool(return_logit_stats and with_entropy and not entropy_requires_grad and float(temperature) == 1.0)
+    z_loss_sum = logits.new_zeros((), dtype=torch.float64) if fuse_stats else None
+    local_max_abs = logits.new_zeros((), dtype=torch.float32) if fuse_stats else None
+    logit_count = 0
 
     def compute_entropy(logits_chunk: torch.Tensor) -> torch.Tensor:
+        nonlocal z_loss_sum, local_max_abs, logit_count
         if entropy_requires_grad:
             return compute_entropy_from_logits(
                 _upcast_chunk_to_fp32(logits_chunk, temperature), tp_group, vocab_size=vocab_size
             )
+        if fuse_stats:
+            ent_chunk, global_lse, chunk_max_abs = compute_entropy_and_logit_stats_from_logits(
+                _upcast_chunk_to_fp32(logits_chunk.detach(), 1.0), tp_group, vocab_size=vocab_size
+            )
+            assert z_loss_sum is not None and local_max_abs is not None
+            z_loss_sum = z_loss_sum + global_lse.to(torch.float64).square().sum()
+            local_max_abs = torch.maximum(local_max_abs, chunk_max_abs)
+            logit_count += int(global_lse.numel())
+            return ent_chunk
         with torch.no_grad():
             return compute_entropy_from_logits(
                 _upcast_chunk_to_fp32(logits_chunk.detach(), temperature), tp_group, vocab_size=vocab_size
@@ -1212,6 +1309,9 @@ def calculate_log_probs_and_entropy(
         if with_entropy:
             entropy = logits.new_zeros((0,), dtype=torch.float32)
 
+    if return_logit_stats:
+        stats = (z_loss_sum, logit_count, local_max_abs) if fuse_stats else None
+        return log_prob, entropy, stats
     return log_prob, entropy
 
 

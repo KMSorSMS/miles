@@ -2067,3 +2067,112 @@ def test_compute_adam_state_diagnostics_hdo_tp_rank_gt_zero_preserves_sharded_pa
         ref_diag["update_to_weight_ratio"], rel=1e-6
     )
     assert hdo_diag["adam_rms_update"] == pytest.approx(ref_diag["adam_rms_update"], rel=1e-6)
+
+
+def test_tinker_losses_fuses_logit_stability_without_redundant_all_reduces(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify tinker_losses fuses z_loss_sum & logit_max_abs into the entropy pass,
+    matching _compute_logit_stability_stats while skipping the redundant 2nd full-vocab sweep."""
+    import torch.distributed as dist
+    from miles.backends.training_utils.loss.hub import logit_processors, math_utils, tinker_losses
+
+    torch.manual_seed(1234)
+    logits = torch.randn(1, 8, 16, dtype=torch.float32, requires_grad=True)
+    tokens = torch.tensor([1, 2, 3, 4, 5, 6, 7, 0], dtype=torch.long)
+    batch = {
+        "sample_indices": [0],
+        "unconcat_tokens": [tokens],
+        "target_tokens": [tokens[2:8]],
+        "total_lengths": [8],
+        "response_lengths": [6],
+        "rollout_log_probs": [torch.full((6,), -1.0)],
+        "advantages": [torch.ones(6)],
+        "loss_masks": [torch.ones(6)],
+        "loss_fn_config": {},
+    }
+    args = Namespace(
+        qkv_format="thd",
+        log_probs_backend="torch",
+        log_probs_chunk_size=3,
+        rollout_temperature=1.0,
+        true_on_policy_mode=False,
+        allgather_cp=False,
+        loss_type="policy_loss",
+        train_backend="megatron",
+        backend=SimpleNamespace(vocab_size=13),
+        debug_unified_grad_fused_logprob=False,
+    )
+
+    fake_ps = SimpleNamespace(
+        tp=SimpleNamespace(size=1, rank=0, group=SimpleNamespace(rank=lambda: 0)),
+        cp=SimpleNamespace(size=1, rank=0, group=None),
+        intra_dp=SimpleNamespace(size=1, rank=0, group=None),
+        intra_dp_cp=SimpleNamespace(size=1, rank=0, group=None),
+    )
+    monkeypatch.setattr(logit_processors, "get_parallel_state", lambda: fake_ps)
+    monkeypatch.setattr(tinker_losses, "get_parallel_state", lambda: fake_ps)
+    monkeypatch.setattr(dist, "all_reduce", lambda tensor, op=None, group=None: None)
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 1)
+    monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+
+    ref_z, ref_tok, ref_max = tinker_losses._compute_logit_stability_stats(args, batch, logits)
+
+    # Assert _compute_logit_stability_stats is NOT called at all during ppo_loss_function!
+    def _must_not_run(*a, **kw):
+        raise AssertionError("Redundant _compute_logit_stability_stats fallback was called!")
+
+    monkeypatch.setattr(tinker_losses, "_compute_logit_stability_stats", _must_not_run)
+    _loss, out = tinker_losses.ppo_loss_function(args, batch, logits, lambda x: x)
+    item = out["per_datum"][0]
+    assert item["logit_tokens"] == int(ref_tok[0].item()) == 6
+    assert item["z_loss_sum"] == pytest.approx(float(ref_z[0].item()), rel=1e-5)
+    assert item["logit_max_abs"] == pytest.approx(float(ref_max[0].item()), rel=1e-6)
+
+    # Also verify exact numerical match for compute_entropy_and_logit_stats_from_logits with vocab padding.
+    ent, global_lse, local_max_abs = math_utils.compute_entropy_and_logit_stats_from_logits(
+        logits[0, 1:7].detach(), process_group=None, vocab_size=13
+    )
+    valid = logits[0, 1:7, :13].detach()
+    expected_lse = torch.logsumexp(valid, dim=-1)
+    probs = torch.softmax(valid, dim=-1)
+    expected_ent = -(probs * torch.log_softmax(valid, dim=-1)).sum(dim=-1)
+    assert torch.allclose(global_lse, expected_lse, atol=1e-5)
+    assert torch.allclose(ent, expected_ent, atol=1e-5)
+    assert float(local_max_abs.item()) == pytest.approx(float(valid.abs().max().item()), rel=1e-6)
+
+
+def test_lora_ab_diagnostics_spectral_skips_ep_replicated_experts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Under EP>1, EP-replicated expert pairs must not be accumulated on ep_rank > 0."""
+    torch.manual_seed(7)
+    dense_a = torch.randn(4, 16)
+    dense_b = torch.randn(16, 4)
+    exp_a = torch.randn(4, 16)
+    exp_b = torch.randn(16, 4)
+    exp_a.allreduce = False
+    exp_b.allreduce = False
+    exp_a._lora_grad_sum_group = "ep"
+    exp_b._lora_grad_sum_group = "ep"
+
+    monkeypatch.setattr(optim_diagnostics, "_all_reduce_tensor", lambda t, g, s: t)
+
+    # On ep_rank=1 (EP=2), only dense_a/b should contribute to spectral rank!
+    monkeypatch.setattr(
+        optim_diagnostics,
+        "_get_parallel_group_info",
+        lambda kind: (1, 2, "ep_grp") if kind == "ep" else (0, 1, None),
+    )
+    diag_ep1_both = optim_diagnostics.compute_lora_ab_diagnostics(
+        [(dense_a, dense_b), (exp_a, exp_b)], include_spectral=True, nominal_rank=4
+    )
+    diag_dense_only = optim_diagnostics.compute_lora_ab_diagnostics(
+        [(dense_a, dense_b)], include_spectral=True, nominal_rank=4
+    )
+    assert diag_ep1_both["lora_effective_rank_util"] == pytest.approx(
+        diag_dense_only["lora_effective_rank_util"], rel=1e-6
+    )
+    assert diag_ep1_both["lora_stable_rank"] == pytest.approx(
+        diag_dense_only["lora_stable_rank"], rel=1e-6
+    )

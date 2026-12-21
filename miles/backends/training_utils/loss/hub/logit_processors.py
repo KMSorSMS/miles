@@ -1,6 +1,6 @@
 from argparse import Namespace
 from collections.abc import Iterator, Sequence
-from typing import Protocol
+from typing import Any, Protocol
 
 import torch
 import torch.distributed as dist
@@ -177,7 +177,8 @@ def get_log_probs_and_entropy(
     max_seq_lens: list[int] | None = None,
     rollout_sampling_mask: Sequence[RolloutSamplingMask] | None = None,
     lm_head: LMHead | None = None,
-) -> dict[str, list[torch.Tensor]]:
+    with_logit_stats: bool = False,
+) -> dict[str, Any]:
     """Compute per-token log-probabilities (and optionally entropy) on responses.
 
     For each sample, extracts response-aligned logits and tokens, then computes
@@ -245,6 +246,7 @@ def get_log_probs_and_entropy(
             entropy_requires_grad=entropy_requires_grad,
             max_seq_lens=max_seq_lens,
             rollout_sampling_mask=rollout_sampling_mask,
+            with_logit_stats=with_logit_stats and not args.allgather_cp,
         )
 
     # we need to turn the all gather kv into zigzag ring attn kv
@@ -359,13 +361,26 @@ def _torch_log_probs_and_entropy(
     response_lengths: list[int],
     with_entropy: bool,
     entropy_requires_grad: bool,
-    max_seq_lens: list[int] | None,
-    rollout_sampling_mask: Sequence[RolloutSamplingMask] | None,
-) -> dict[str, list[torch.Tensor]]:
+    max_seq_lens: list[int] | None = None,
+    rollout_sampling_mask: Sequence[RolloutSamplingMask] | None = None,
+    with_logit_stats: bool = False,
+) -> dict[str, Any]:
     """Each sample's response chunk through ``calculate_log_probs_and_entropy``."""
     parallel_state = get_parallel_state()
     log_probs_list = []
     entropy_list = []
+    use_fused_logit_stats = bool(
+        with_logit_stats
+        and with_entropy
+        and not entropy_requires_grad
+        and not args.true_on_policy_mode
+        and args.loss_type != "score_centering"
+        and float(args.rollout_temperature) == 1.0
+        and rollout_sampling_mask is None
+    )
+    z_loss_sums_list: list[torch.Tensor] = []
+    logit_tokens_list: list[float] = []
+    logit_max_abs_list: list[torch.Tensor] = []
     response_chunks = _iter_response_chunks(
         logits,
         args=args,
@@ -399,29 +414,63 @@ def _torch_log_probs_and_entropy(
             if not entropy_requires_grad:
                 entropy = entropy.detach()
         else:
-            log_prob, entropy = calculate_log_probs_and_entropy(
-                logits_chunk,
-                tokens_chunk,
-                parallel_state.tp.group,
-                with_entropy=with_entropy,
-                entropy_requires_grad=entropy_requires_grad,
-                chunk_size=args.log_probs_chunk_size,
-                true_on_policy=args.true_on_policy_mode,
-                vocab_size=args.backend.vocab_size if args.train_backend == "megatron" else None,
-                sampling_mask=sampling_mask,
-                temperature=1.0 if args.true_on_policy_mode else args.rollout_temperature,
-                debug_unified_grad_fused_logprob=args.debug_unified_grad_fused_logprob,
-            )
+            if use_fused_logit_stats:
+                log_prob, entropy, stats = calculate_log_probs_and_entropy(
+                    logits_chunk,
+                    tokens_chunk,
+                    parallel_state.tp.group,
+                    with_entropy=with_entropy,
+                    entropy_requires_grad=entropy_requires_grad,
+                    chunk_size=args.log_probs_chunk_size,
+                    true_on_policy=args.true_on_policy_mode,
+                    vocab_size=args.backend.vocab_size if args.train_backend == "megatron" else None,
+                    sampling_mask=sampling_mask,
+                    temperature=1.0,
+                    debug_unified_grad_fused_logprob=args.debug_unified_grad_fused_logprob,
+                    return_logit_stats=True,
+                )
+                if stats is not None:
+                    z_sum, tok_cnt, max_abs = stats
+                    z_loss_sums_list.append(z_sum)
+                    logit_tokens_list.append(float(tok_cnt))
+                    logit_max_abs_list.append(max_abs)
+            else:
+                log_prob, entropy = calculate_log_probs_and_entropy(
+                    logits_chunk,
+                    tokens_chunk,
+                    parallel_state.tp.group,
+                    with_entropy=with_entropy,
+                    entropy_requires_grad=entropy_requires_grad,
+                    chunk_size=args.log_probs_chunk_size,
+                    true_on_policy=args.true_on_policy_mode,
+                    vocab_size=args.backend.vocab_size if args.train_backend == "megatron" else None,
+                    sampling_mask=sampling_mask,
+                    temperature=1.0 if args.true_on_policy_mode else args.rollout_temperature,
+                    debug_unified_grad_fused_logprob=args.debug_unified_grad_fused_logprob,
+                )
 
         log_probs_list.append(log_prob.squeeze(-1))
         if with_entropy:
             entropy_list.append(entropy)
 
-    res = {
+    res: dict[str, Any] = {
         "log_probs": log_probs_list,
     }
     if with_entropy:
         res["entropy"] = entropy_list
+    if use_fused_logit_stats and len(z_loss_sums_list) == len(log_probs_list):
+        device = logits.device
+        if z_loss_sums_list:
+            z_loss_sums = torch.stack(z_loss_sums_list)
+            logit_tokens = torch.tensor(logit_tokens_list, dtype=torch.float32, device=device)
+            logit_max_abs = torch.stack(logit_max_abs_list)
+        else:
+            z_loss_sums = torch.zeros(0, dtype=torch.float64, device=device)
+            logit_tokens = torch.zeros(0, dtype=torch.float32, device=device)
+            logit_max_abs = torch.zeros(0, dtype=torch.float32, device=device)
+        if parallel_state.tp.size > 1 and logit_max_abs.numel() > 0:
+            dist.all_reduce(logit_max_abs, op=dist.ReduceOp.MAX, group=parallel_state.tp.group)
+        res["logit_stats"] = (z_loss_sums, logit_tokens, logit_max_abs)
     return res
 
 

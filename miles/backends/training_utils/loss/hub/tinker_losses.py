@@ -183,6 +183,32 @@ def _target_logprobs_and_entropy(
     return outputs["log_probs"], outputs.get("entropy")
 
 
+_DEFAULT_TARGET_LOGPROBS_AND_ENTROPY = _target_logprobs_and_entropy
+
+
+def _target_logprobs_entropy_and_stats(
+    args: Namespace, batch: RolloutBatch, logits: torch.Tensor
+) -> tuple[list[torch.Tensor], list[torch.Tensor] | None, tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None]:
+    # Preserve compatibility with unit tests that monkeypatch `_target_logprobs` or `_target_logprobs_and_entropy`.
+    if _target_logprobs is not _DEFAULT_TARGET_LOGPROBS:
+        return _target_logprobs(args, batch, logits), None, None
+    if _target_logprobs_and_entropy is not _DEFAULT_TARGET_LOGPROBS_AND_ENTROPY:
+        log_probs, entropies = _target_logprobs_and_entropy(args, batch, logits)
+        return log_probs, entropies, None
+    outputs = get_log_probs_and_entropy(
+        logits,
+        args=args,
+        unconcat_tokens=_build_label_tokens(batch),
+        total_lengths=batch["total_lengths"],
+        response_lengths=batch["response_lengths"],
+        with_entropy=True,
+        entropy_requires_grad=False,
+        max_seq_lens=batch.get("max_seq_lens", None),
+        with_logit_stats=True,
+    )
+    return outputs["log_probs"], outputs.get("entropy"), outputs.get("logit_stats")
+
+
 @torch.no_grad()
 def _compute_logit_stability_stats(
     args: Namespace,
@@ -462,12 +488,14 @@ def _sum_loss_and_outputs(
     per_datum_losses: list[torch.Tensor],
     entropies: list[torch.Tensor] | None = None,
     mis_stats: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    logit_stats: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, dict]:
     if any(log_prob.numel() for log_prob in log_probs):
         loss = torch.stack(per_datum_losses).sum()
     else:
         loss = logits[..., :0].sum(dtype=torch.float32)  # zero, but still connected to logits for backward
-    logit_stats = _compute_logit_stability_stats(args, batch, logits) if entropies is not None else None
+    if logit_stats is None and entropies is not None:
+        logit_stats = _compute_logit_stability_stats(args, batch, logits)
     per_datum = _gather_per_datum_outputs(
         args, batch, log_probs, per_datum_losses, entropies=entropies, logit_stats=logit_stats, mis_stats=mis_stats
     )
@@ -480,7 +508,7 @@ def cross_entropy_loss_function(
     logits: torch.Tensor,
     sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],
 ) -> tuple[torch.Tensor, dict]:
-    log_probs, entropies = _target_logprobs_and_entropy(args, batch, logits)
+    log_probs, entropies, logit_stats = _target_logprobs_entropy_and_stats(args, batch, logits)
     per_datum_losses = [
         -(_as_tensor_like(weights, log_prob) * log_prob * mask).sum()
         for log_prob, weights, mask in zip(
@@ -490,7 +518,9 @@ def cross_entropy_loss_function(
             strict=True,
         )
     ]
-    return _sum_loss_and_outputs(args, batch, logits, log_probs, per_datum_losses, entropies=entropies)
+    return _sum_loss_and_outputs(
+        args, batch, logits, log_probs, per_datum_losses, entropies=entropies, logit_stats=logit_stats
+    )
 
 
 def _safe_masked_delta(
@@ -519,7 +549,7 @@ def importance_sampling_loss_function(
     tis_clip_high = config.get("tis_clip_high")
     log_tis_low = math.log(float(tis_clip_low)) if (tis_clip_low is not None and float(tis_clip_low) > 0.0) else None
     log_tis_high = math.log(float(tis_clip_high)) if tis_clip_high is not None else None
-    log_probs, entropies = _target_logprobs_and_entropy(args, batch, logits)
+    log_probs, entropies, logit_stats = _target_logprobs_entropy_and_stats(args, batch, logits)
     local_advantages = _local_response_values(args, batch, batch["advantages"])
     local_masks = _local_response_masks(args, batch, log_probs)
     mis_stats = None
@@ -541,7 +571,7 @@ def importance_sampling_loss_function(
         ratio = torch.exp(safe_delta)
         per_datum_losses.append(-(ratio * _as_tensor_like(advantage, log_prob) * mask).sum())
     return _sum_loss_and_outputs(
-        args, batch, logits, log_probs, per_datum_losses, entropies=entropies, mis_stats=mis_stats
+        args, batch, logits, log_probs, per_datum_losses, entropies=entropies, mis_stats=mis_stats, logit_stats=logit_stats
     )
 
 
@@ -556,7 +586,7 @@ def ppo_loss_function(
     clip_high = float(config.get("clip_high_threshold", PPO_DEFAULTS["clip_high_threshold"]))
     log_clip_low = math.log(clip_low) if clip_low > 0.0 else None
     log_clip_high = math.log(clip_high) if clip_high > 0.0 else None
-    log_probs, entropies = _target_logprobs_and_entropy(args, batch, logits)
+    log_probs, entropies, logit_stats = _target_logprobs_entropy_and_stats(args, batch, logits)
     local_advantages = _local_response_values(args, batch, batch["advantages"])
     local_masks = _local_response_masks(args, batch, log_probs)
     mis_stats = None
@@ -584,7 +614,7 @@ def ppo_loss_function(
         objective = effective_ratio * advantages
         per_datum_losses.append(-(objective * mask).sum())
     return _sum_loss_and_outputs(
-        args, batch, logits, log_probs, per_datum_losses, entropies=entropies, mis_stats=mis_stats
+        args, batch, logits, log_probs, per_datum_losses, entropies=entropies, mis_stats=mis_stats, logit_stats=logit_stats
     )
 
 
@@ -598,7 +628,7 @@ def cispo_loss_function(
     clip_low = float(config.get("clip_low_threshold", CISPO_DEFAULTS["clip_low_threshold"]))
     clip_high = float(config.get("clip_high_threshold", CISPO_DEFAULTS["clip_high_threshold"]))
     max_log_cap = max(_MIS_EXP_CLAMP, math.log(max(clip_high, 1.0)) + 1.0)
-    log_probs, entropies = _target_logprobs_and_entropy(args, batch, logits)
+    log_probs, entropies, logit_stats = _target_logprobs_entropy_and_stats(args, batch, logits)
     local_advantages = _local_response_values(args, batch, batch["advantages"])
     local_masks = _local_response_masks(args, batch, log_probs)
     mis_stats = None
@@ -617,7 +647,7 @@ def cispo_loss_function(
         coefficient = torch.clamp(ratio, clip_low, clip_high).detach()
         per_datum_losses.append(-(coefficient * log_prob * _as_tensor_like(advantage, log_prob) * mask).sum())
     return _sum_loss_and_outputs(
-        args, batch, logits, log_probs, per_datum_losses, entropies=entropies, mis_stats=mis_stats
+        args, batch, logits, log_probs, per_datum_losses, entropies=entropies, mis_stats=mis_stats, logit_stats=logit_stats
     )
 
 
@@ -629,7 +659,7 @@ def dro_loss_function(
 ) -> tuple[torch.Tensor, dict]:
     config = batch.get("loss_fn_config") or {}
     beta = config.get("beta", DRO_DEFAULTS["beta"])
-    log_probs, entropies = _target_logprobs_and_entropy(args, batch, logits)
+    log_probs, entropies, logit_stats = _target_logprobs_entropy_and_stats(args, batch, logits)
     local_advantages = _local_response_values(args, batch, batch["advantages"])
     local_masks = _local_response_masks(args, batch, log_probs)
     mis_stats = None
@@ -647,7 +677,7 @@ def dro_loss_function(
         objective = log_prob * _as_tensor_like(advantage, log_prob) - 0.5 * beta * divergence**2
         per_datum_losses.append(-(objective * mask).sum())
     return _sum_loss_and_outputs(
-        args, batch, logits, log_probs, per_datum_losses, entropies=entropies, mis_stats=mis_stats
+        args, batch, logits, log_probs, per_datum_losses, entropies=entropies, mis_stats=mis_stats, logit_stats=logit_stats
     )
 
 
