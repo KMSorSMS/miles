@@ -307,6 +307,7 @@ class TinkerFullFTTrainRayActor(MegatronTrainRayActor):
 
         # save_hf_model calls write_checkpoint_dir which wipes and recreates staging_dir,
         # so manifest.json must be written strictly after save_hf_model completes.
+        local_exc: BaseException | None = None
         try:
             save_hf_model(
                 self.args,
@@ -317,10 +318,22 @@ class TinkerFullFTTrainRayActor(MegatronTrainRayActor):
                 path=staging_dir,
                 raise_on_error=True,
             )
-        except BaseException:
+        except BaseException as exc:
+            local_exc = exc
+
+        gathered_errs: list[str | None] = [None] * dist.get_world_size(group=group)
+        dist.all_gather_object(
+            gathered_errs,
+            f"rank {dist.get_rank()}: {type(local_exc).__name__}: {local_exc}" if local_exc is not None else None,
+            group=group,
+        )
+        if any(err is not None for err in gathered_errs):
             if dist.get_rank() == 0:
                 shutil.rmtree(staging_dir, ignore_errors=True)
-            raise
+            if local_exc is not None:
+                raise local_exc
+            first_err = next(err for err in gathered_errs if err is not None)
+            raise RuntimeError(f"export_tinker_hf failed on peer rank ({first_err})")
 
         dist.barrier(group=group)
         result = None

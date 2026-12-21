@@ -217,6 +217,26 @@ class TestMilesFullFTRuntime:
         await rt.ensure_gpu_owner("sampling")
         assert [name for name, _ in trainer.calls] == ["trainer.offload", "ic.onload_weights", "ic.onload_kv"]
 
+    async def test_colocate_gpu_peak_skips_onload_weights_when_offload_rollout_disabled(self) -> None:
+        trainer = _FakeTrainer()
+        ic = _FakeInferenceController(trainer.calls)
+        rt = MilesFullFTRuntime(
+            trainer,
+            ic,
+            "http://router:30000",
+            colocate=True,
+            offload_train=True,
+            offload_rollout=False,
+            colocate_memory_peak_device="gpu",
+        )
+        await rt.ensure_gpu_owner("training")
+        trainer.calls.clear()
+        await rt.sync_weights_to_sampler(weight_version=1)
+        call_names = [name for name, _ in trainer.calls]
+        assert "ic.onload_weights" not in call_names
+        assert "ic.onload_kv" not in call_names
+        assert call_names[:2] == ["trainer.clear_memory", "trainer.offload"]
+
     async def test_state_rpcs_and_sample_omits_lora_path(self, monkeypatch: pytest.MonkeyPatch) -> None:
         sent_payloads: list[dict] = []
 

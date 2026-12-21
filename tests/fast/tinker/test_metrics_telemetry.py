@@ -1972,3 +1972,98 @@ def test_tinker_actor_resets_diagnostic_step_and_z_loss_uses_fp64(
     assert optim_diagnostics.next_diagnostic_step(opt) == 2
     actor.load_tinker_state(str(ckpt_dir), load_optimizer=True, expected_metadata={"base_model": "m"})
     assert optim_diagnostics.next_diagnostic_step(opt) == 8
+
+
+def test_compute_adam_state_diagnostics_hdo_tp_rank_gt_zero_preserves_sharded_params(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HDO clones strip .tensor_model_parallel/.shared; compute_adam_state_diagnostics
+    must resolve orig_param via inner_param_to_orig_param so TP ranks > 0 are not dropped."""
+    monkeypatch.setattr(
+        optim_diagnostics,
+        "_get_parallel_group_info",
+        lambda kind: (1, 2, None) if kind == "tp" else (0, 1, None),
+    )
+
+    # Original sharded parameter (lives on TP rank 1) and replicated non-TP parameter
+    orig_sharded = torch.nn.Parameter(torch.full((8,), 2.0, dtype=torch.float32))
+    orig_sharded.tensor_model_parallel = True
+    orig_replicated = torch.nn.Parameter(torch.full((8,), 3.0, dtype=torch.float32))
+    orig_replicated.tensor_model_parallel = False
+
+    # HDO child clones carry NONE of Megatron custom attributes
+    clone_sharded = orig_sharded.detach().clone()
+    clone_replicated = orig_replicated.detach().clone()
+    assert not hasattr(clone_sharded, "tensor_model_parallel")
+
+    inner_adam = SimpleNamespace(
+        param_groups=[
+            {
+                "params": [clone_sharded, clone_replicated],
+                "betas": (0.9, 0.999),
+                "eps": 1e-8,
+                "lr": 1e-3,
+                "weight_decay": 0.0,
+            }
+        ],
+        state={
+            clone_sharded: {
+                "step": torch.tensor(10.0),
+                "exp_avg": torch.full((8,), 0.5, dtype=torch.float32),
+                "exp_avg_sq": torch.full((8,), 0.25, dtype=torch.float32),
+            },
+            clone_replicated: {
+                "step": torch.tensor(10.0),
+                "exp_avg": torch.full((8,), 0.5, dtype=torch.float32),
+                "exp_avg_sq": torch.full((8,), 0.25, dtype=torch.float32),
+            },
+        },
+    )
+    hdo_wrapper = SimpleNamespace(
+        sub_optimizers=[inner_adam],
+        inner_param_to_orig_param={
+            clone_sharded: orig_sharded,
+            clone_replicated: orig_replicated,
+        },
+    )
+    sub_opt = SimpleNamespace(
+        is_stub_optimizer=False,
+        optimizer=hdo_wrapper,
+        grad_stats_parallel_group=None,
+    )
+
+    # Compute expected ground-truth from the single non-duplicate sharded param on TP rank 1
+    ref_opt = SimpleNamespace(
+        is_stub_optimizer=False,
+        optimizer=SimpleNamespace(
+            param_groups=[
+                {
+                    "params": [orig_sharded],
+                    "betas": (0.9, 0.999),
+                    "eps": 1e-8,
+                    "lr": 1e-3,
+                    "weight_decay": 0.0,
+                }
+            ],
+            state={
+                orig_sharded: inner_adam.state[clone_sharded],
+            },
+        ),
+        grad_stats_parallel_group=None,
+    )
+
+    hdo_diag = optim_diagnostics.compute_adam_state_diagnostics([sub_opt], grad_norm=1.0, param_norm=10.0)
+    ref_diag = optim_diagnostics.compute_adam_state_diagnostics([ref_opt], grad_norm=1.0, param_norm=10.0)
+    # Control: without inner_param_to_orig_param, HDO clones on TP rank 1 lack .tensor_model_parallel and are dropped.
+    unmapped_sub_opt = SimpleNamespace(
+        is_stub_optimizer=False,
+        optimizer=SimpleNamespace(sub_optimizers=[inner_adam]),
+        grad_stats_parallel_group=None,
+    )
+    assert optim_diagnostics.compute_adam_state_diagnostics([unmapped_sub_opt], grad_norm=1.0, param_norm=10.0) == {}
+    assert hdo_diag, "HDO on TP rank 1 must not drop sharded params and return empty dict"
+    assert hdo_diag["update_norm"] == pytest.approx(ref_diag["update_norm"], rel=1e-6)
+    assert hdo_diag["update_to_weight_ratio"] == pytest.approx(
+        ref_diag["update_to_weight_ratio"], rel=1e-6
+    )
+    assert hdo_diag["adam_rms_update"] == pytest.approx(ref_diag["adam_rms_update"], rel=1e-6)

@@ -184,6 +184,18 @@ def _sanitize_value(key: str, value: Any) -> Any:
     return str(value)
 
 
+def _sanitize_argv_value(val: str) -> str:
+    stripped = val.strip()
+    if stripped.startswith(("{", "[")):
+        try:
+            parsed = json.loads(stripped)
+        except Exception:
+            parsed = None
+        if isinstance(parsed, (dict, list)):
+            return json.dumps(_sanitize_value("", parsed), separators=(",", ":"))
+    return _URL_CRED_RE.sub(r"\1***@", val)
+
+
 def _sanitize_argv(argv: list[str] | tuple[str, ...]) -> list[str]:
     out: list[str] = []
     redact_next = False
@@ -196,14 +208,14 @@ def _sanitize_argv(argv: list[str] | tuple[str, ...]) -> list[str]:
         if s.startswith("-"):
             if "=" in s:
                 flag, val = s.split("=", 1)
-                redacted = "***" if _SECRET_KEY_RE.search(flag) else _URL_CRED_RE.sub(r"\1***@", val)
+                redacted = "***" if _SECRET_KEY_RE.search(flag) else _sanitize_argv_value(val)
                 out.append(f"{flag}={redacted}")
             else:
                 out.append(s)
                 if _SECRET_KEY_RE.search(s):
                     redact_next = True
         else:
-            out.append(_URL_CRED_RE.sub(r"\1***@", s))
+            out.append(_sanitize_argv_value(s))
     return out
 
 
@@ -978,7 +990,8 @@ class MilesFullFTRuntime(_BaseMilesRuntime):
             if was_training:
                 if self.colocate_memory_peak_device == "gpu":
                     await self.trainer.clear_memory()
-                    await self.inference_controller.onload_weights()
+                    if self.offload_rollout:
+                        await self.inference_controller.onload_weights()
                     await self._offload_trainer()
                 else:
                     await self._offload_trainer()

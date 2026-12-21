@@ -59,7 +59,9 @@ async def test_client_config_and_capabilities_for_full_ft(full_ft_client: httpx.
     caps = (await full_ft_client.get("/api/v1/get_server_capabilities")).json()
     assert caps["supported_models"][0]["training_mode"] == "full_ft"
 
-    sc_resp = await full_ft_client.get("/api/v1/server_config")
+    unauth_sc = await full_ft_client.get("/api/v1/server_config")
+    assert unauth_sc.status_code == 400
+    sc_resp = await full_ft_client.get("/api/v1/server_config", headers=_headers())
     assert sc_resp.status_code == 200
     sc = sc_resp.json()
     assert sc["schema_version"] == 1
@@ -130,6 +132,9 @@ async def test_server_config_endpoint_sanitizes_secrets_and_exposes_snapshot(tmp
             "wandb-secret-value",
             "--api-token=tok-secret",
             "--endpoint=http://user:pw@10.0.0.1:8080/v1",
+            "--train-env-vars",
+            '{"WANDB_API_KEY":"wandb-env-secret","HF_TOKEN":"hf-secret","SAFE":"ok"}',
+            '--rollout-env-vars={"API_KEY":"rollout-secret","PROXY":"http://u:p@10.0.0.2:8080"}',
         ],
     )
     assert snapshot["tinker"]["training_mode"] == "full_ft"
@@ -148,6 +153,13 @@ async def test_server_config_endpoint_sanitizes_secrets_and_exposes_snapshot(tmp
     assert "tok-secret" not in " ".join(snapshot["argv"])
     assert "--api-token=***" in snapshot["argv"]
     assert "--endpoint=http://***@10.0.0.1:8080/v1" in snapshot["argv"]
+    joined_argv = " ".join(snapshot["argv"])
+    assert "wandb-env-secret" not in joined_argv
+    assert "hf-secret" not in joined_argv
+    assert "rollout-secret" not in joined_argv
+    assert "u:p@" not in joined_argv
+    assert '{"WANDB_API_KEY":"***","HF_TOKEN":"***","SAFE":"ok"}' in snapshot["argv"]
+    assert '--rollout-env-vars={"API_KEY":"***","PROXY":"http://***@10.0.0.2:8080"}' in snapshot["argv"]
     assert "hostname" in snapshot["hardware"]
     assert "python" in snapshot["versions"]
     assert "sha" in snapshot["git"]
@@ -156,7 +168,9 @@ async def test_server_config_endpoint_sanitizes_secrets_and_exposes_snapshot(tmp
     service.config.server_config = snapshot
     transport = httpx.ASGITransport(app=build_app(service))
     async with httpx.AsyncClient(transport=transport, base_url="http://gateway") as http:
-        resp = await http.get("/api/v1/server_config")
+        unauth = await http.get("/api/v1/server_config")
+        assert unauth.status_code == 400
+        resp = await http.get("/api/v1/server_config", headers=_headers())
         assert resp.status_code == 200
         body = resp.json()
         assert body["topology"]["tp_size"] == 2

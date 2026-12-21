@@ -610,6 +610,12 @@ def compute_adam_state_diagnostics(
             )  # config-access-exempt: Megatron stub optimizers set is_stub_optimizer=True
         )
         model_param_map = {} if is_stub else build_param_to_model_param_map(sub_opt)
+        outer_inner = getattr(
+            sub_opt, "optimizer", None
+        )  # config-access-exempt: Megatron optimizer wrappers expose .optimizer
+        inner_to_orig = getattr(
+            outer_inner, "inner_param_to_orig_param", None
+        )  # config-access-exempt: HybridDeviceOptimizer maps CPU/GPU child params back to orig sharded params holding TP/shared metadata
         seen_ids: set[int] = set()
         inner_opts = () if is_stub else _iter_inner_adam_optimizers(sub_opt)
         for opt in inner_opts:
@@ -639,7 +645,10 @@ def compute_adam_state_diagnostics(
                 for param in params:
                     if not isinstance(param, torch.Tensor) or id(param) in seen_ids:
                         continue
-                    if _is_duplicate_param(param, model_param_map):
+                    orig_param = (
+                        inner_to_orig.get(param, param) if isinstance(inner_to_orig, dict) else param
+                    )
+                    if _is_duplicate_param(orig_param, model_param_map):
                         continue
                     st = state_dict.get(param)
                     if not isinstance(st, dict):

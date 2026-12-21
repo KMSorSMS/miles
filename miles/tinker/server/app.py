@@ -128,7 +128,8 @@ def build_app(service: TinkerService) -> FastAPI:
 
     @app.post("/api/v1/server_config")
     @app.get("/api/v1/server_config")
-    async def get_server_config():
+    async def get_server_config(request: Request):
+        _tenant(request)
         return service.server_config()
 
     @app.post("/api/v1/create_model")
