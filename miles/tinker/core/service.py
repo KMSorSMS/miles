@@ -91,6 +91,7 @@ class TinkerService:
         self._arrival_counter = 0
         self._batch_counter = 0
         self._background_error: BaseException | None = None
+        self._draining: bool = False
         # why each model closed, so later requests get the reason instead of "unknown model"
         self._close_reasons: dict[str, str] = {}
         # ended sessions, kept a lease long and at least the SDK's retry window so a retried finish is answered
@@ -112,6 +113,24 @@ class TinkerService:
 
     def capabilities_extra(self) -> dict:
         return self._gateway_backend.capabilities_extra()
+
+    def request_drain(self) -> None:
+        """Stop admitting new work and exit the dispatch loop once the active unit finishes."""
+        self._draining = True
+        self._wake.set()
+
+    async def health_check(self) -> tuple[bool, str]:
+        """Report real gateway + trainer worker liveness for /api/v1/healthz."""
+        if self._background_error is not None:
+            return False, f"background error: {self._background_error}"
+        if self._draining:
+            return False, "draining"
+        try:
+            if await self._gateway_backend.trainer_dead():
+                return False, "trainer workers dead"
+        except Exception as exc:
+            return False, f"trainer health check failed: {exc}"
+        return True, "ok"
 
     def server_config(self) -> dict:
         if self.config.server_config is not None:
@@ -143,6 +162,9 @@ class TinkerService:
             while True:
                 if self._background_error is not None:
                     raise self._background_error
+                if self._draining:
+                    logger.info("tinker gateway drain complete; stopping dispatcher cleanly")
+                    break
                 # unit selection shares the critical section with execution, so
                 # lease expiry cannot reclaim a model queue between the two
                 async with self._trainer_lock:
@@ -363,6 +385,8 @@ class TinkerService:
 
     def submit(self, tenant: str, op: str, payload: dict) -> str:
         """Admit a decoded command; content errors settle its future as a user failure."""
+        if self._draining:
+            raise UserInputError("gateway is draining for shutdown; retry after restart")
         try:
             op = CommandOp(op)
         except ValueError:

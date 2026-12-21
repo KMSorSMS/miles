@@ -1,4 +1,6 @@
 import asyncio
+import os
+import signal
 import logging
 from argparse import Namespace
 from contextlib import suppress
@@ -214,14 +216,51 @@ async def serve(args, *, disposer: Disposer):
     # not keep answering /healthz while every training future pends forever
     service_task = asyncio.create_task(service.run())
     server_task = asyncio.create_task(server.serve())
+    drain_timeout_s = max(1.0, float(os.environ.get("TINKER_SHUTDOWN_DRAIN_TIMEOUT_S", "60")))
+
+    loop = asyncio.get_running_loop()
+    installed_sigs: list[signal.Signals] = []
+
+    def _on_shutdown_signal(sig: signal.Signals) -> None:
+        logger.warning(
+            "tinker gateway received %s; requesting graceful drain (timeout=%.1fs)",
+            sig.name,
+            drain_timeout_s,
+        )
+        service.request_drain()
+        server.should_exit = True
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, _on_shutdown_signal, sig)
+            installed_sigs.append(sig)
+        except (NotImplementedError, RuntimeError):
+            pass
+
     try:
         done, _ = await asyncio.wait({service_task, server_task}, return_when=asyncio.FIRST_COMPLETED)
         for task in done:
             task.result()
     finally:
+        for sig in installed_sigs:
+            with suppress(Exception):
+                loop.remove_signal_handler(sig)
+        # Allow any in-flight save_state / optim_step unit to finish cleanly before cancelling.
+        server.should_exit = True
+        service.request_drain()
+        if not service_task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(service_task), timeout=drain_timeout_s)
+            except TimeoutError:
+                logger.warning(
+                    "tinker gateway drain timed out after %.1fs; cancelling dispatcher", drain_timeout_s
+                )
+            except Exception:
+                pass
         for task in (service_task, server_task):
-            task.cancel()
-            with suppress(asyncio.CancelledError):
+            if not task.done():
+                task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
                 await task
 
 
