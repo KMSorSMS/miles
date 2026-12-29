@@ -282,7 +282,9 @@ class TestMilesFullFTRuntime:
             "trainer.update_weights",
             "ic.end_update_weights",
             "ic.onload_kv",
+            "ic.prepare_rollout",
         ]
+        assert trainer.calls[-1][1]["rollout_id"] == 3
         assert trainer.calls[3][1]["weight_version"] == "3"
 
     async def test_broadcast_aborts_on_empty_cells_or_missing_weight_version(self) -> None:
