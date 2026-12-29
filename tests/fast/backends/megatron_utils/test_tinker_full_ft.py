@@ -416,7 +416,8 @@ def test_ensure_hdo_state_initialized_on_cpu() -> None:
         def __init__(self):
             self.state = {}
             self.param_groups = [{"params": [p_shard]}]
-            self.sub_optimizers = [SimpleNamespace(param_groups=[{"params": [master_cpu]}])]
+            self.cpu_optimizers = [SimpleNamespace(param_groups=[{"params": [master_cpu]}])]
+            self.gpu_optimizer = None
             self.inner_param_to_orig_param = {master_cpu: p_shard}
 
     inner = _FakeHDO()

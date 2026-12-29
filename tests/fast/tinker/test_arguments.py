@@ -159,7 +159,7 @@ class TestTinkerFullFTArguments:
         validate_tinker_args(_tinker_args(**{**base_kwargs, "tinker_lora_groups": ["attn", "unembed"]}))
 
         # linear_attention + CP > 1 fails fast
-        with pytest.raises(AssertionError, match="context_parallel_size"):
+        with pytest.raises(AssertionError, match="--context-parallel-size 1"):
             validate_tinker_args(
                 _tinker_args(
                     **{

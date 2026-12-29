@@ -405,13 +405,11 @@ class TestGatewayDeterminism:
             training_mode="full_ft",
             deterministic=False,
         )
-        assert FullFTGatewayBackend(FakeFullFTRuntime(), ft_cfg_det).client_config() == {
-            "create_model_via_load_weights": True,
-            "parallel_fwdbwd_chunks": False,
-        }
-        assert FullFTGatewayBackend(FakeFullFTRuntime(), ft_cfg_off).client_config() == {
-            "create_model_via_load_weights": True
-        }
+        ft_det = FullFTGatewayBackend(FakeFullFTRuntime(), ft_cfg_det)
+        ft_off = FullFTGatewayBackend(FakeFullFTRuntime(), ft_cfg_off)
+        assert ft_det.supports_create_via_load_weights is True
+        assert ft_det.client_config() == {"parallel_fwdbwd_chunks": False}
+        assert ft_off.client_config() == {}
 
     async def test_lora_seed_forwarding_and_default_lora_seed_fallback(self, tmp_path) -> None:
         cfg = make_config(tmp_path, deterministic=True, default_lora_seed=1234)

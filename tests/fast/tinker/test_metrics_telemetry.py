@@ -1929,7 +1929,9 @@ def test_tinker_actor_resets_diagnostic_step_and_z_loss_uses_fp64(
     actor = tinker_actor.TinkerFullFTTrainRayActor.__new__(tinker_actor.TinkerFullFTTrainRayActor)
     actor._heartbeat = SimpleNamespace(bump=lambda: None)
     actor._base_ckpt_load_config = SimpleNamespace(load=str(tmp_path), ckpt_step=None)
+    actor._asleep = False
     actor.args = SimpleNamespace(
+        offload_train=False,
         stream_optimizer_state_to_disk=False,
         backend=SimpleNamespace(
             chunked_optimizer_state_offload=False,

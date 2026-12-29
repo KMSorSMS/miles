@@ -133,18 +133,22 @@ def validate_tinker_args(args):
         assert not megatron_args.get(
             "overlap_param_gather", False
         ), "Full-FT Tinker does not support --overlap-param-gather"
-        assert not megatron_args.get(
-            "chunked_optimizer_state_offload", False
+        assert not (
+            megatron_args.get("chunked_optimizer_state_offload", False)
+            or _arg_get(args, "chunked_optimizer_state_offload", False)
         ), "Full-FT Tinker does not support --chunked-optimizer-state-offload"
-        assert not megatron_args.get(
-            "offload_optimizer_states", False
+        assert not (
+            megatron_args.get("offload_optimizer_states", False)
+            or _arg_get(args, "offload_optimizer_states", False)
         ), "Full-FT Tinker does not support --offload-optimizer-states"
-        assert not _arg_get(args, "debug_disable_optimizer", False), "Full-FT Tinker requires an enabled optimizer"
+        assert not _arg_get(
+            args, "debug_disable_optimizer", False
+        ), "Full-FT Tinker does not support --debug-disable-optimizer"
         assert not _arg_get(
             args, "stream_optimizer_state_to_disk", False
         ), "Full-FT Tinker does not support --stream-optimizer-state-to-disk"
         assert not _arg_get(args, "indep_dp", False), "Full-FT Tinker does not support --indep-dp"
-        optimizer_name = megatron_args.get("optimizer")
+        optimizer_name = megatron_args.get("optimizer") or _arg_get(args, "optimizer")
         if optimizer_name is not None:
             assert str(optimizer_name).lower() == "adam", (
                 f"Full-FT Tinker only implements Adam semantics; got --optimizer {optimizer_name!r}"
