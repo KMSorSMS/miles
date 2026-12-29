@@ -279,6 +279,35 @@ def decode_sample_request(payload: dict) -> dict:
 # -------- result rendering (JSON; proto_codec renders the binary forms) --------
 
 
+def aggregate_forward_backward_metrics(outputs: list[dict]) -> dict[str, float]:
+    """Aggregate per-datum forward/backward metrics consistently for JSON and protobuf encoders."""
+    metrics: dict[str, float] = {"loss:sum": float(sum(output["loss"] for output in outputs))}
+    has_logit_tokens = bool(outputs) and all("logit_tokens" in output for output in outputs)
+    total_logit_tokens = sum(int(output["logit_tokens"]) for output in outputs) if has_logit_tokens else None
+    if has_logit_tokens and total_logit_tokens and all("z_loss_sum" in output for output in outputs):
+        z_loss_mean = float(sum(float(output["z_loss_sum"]) for output in outputs) / total_logit_tokens)
+        if math.isfinite(z_loss_mean):
+            metrics["z_loss:mean"] = z_loss_mean
+    if outputs and all("logit_max_abs" in output for output in outputs):
+        if total_logit_tokens is None or total_logit_tokens > 0:
+            max_abs = float(max(float(output["logit_max_abs"]) for output in outputs))
+            if math.isfinite(max_abs):
+                metrics["logit_max_abs:max"] = max_abs
+    if outputs and all("mis_seq_active" in output and "mis_seq_masked" in output for output in outputs):
+        total_seq_active = sum(float(output["mis_seq_active"]) for output in outputs)
+        if total_seq_active > 0.0:
+            val = float(sum(float(output["mis_seq_masked"]) for output in outputs) / total_seq_active)
+            if math.isfinite(val):
+                metrics["mis_seq_masked_frac:mean"] = val
+    if outputs and all("mis_token_active" in output and "mis_token_masked" in output for output in outputs):
+        total_tok_active = sum(float(output["mis_token_active"]) for output in outputs)
+        if total_tok_active > 0.0:
+            val = float(sum(float(output["mis_token_masked"]) for output in outputs) / total_tok_active)
+            if math.isfinite(val):
+                metrics["mis_token_masked_frac:mean"] = val
+    return metrics
+
+
 def render_result(result: dict) -> dict:
     op = result["op"]
     if op in ("forward_backward", "forward_only"):
@@ -294,36 +323,11 @@ def render_result(result: dict) -> dict:
                 record["entropy"] = _tensor_json(output["entropy"])
             loss_fn_outputs.append(record)
 
-        metrics: dict[str, float] = {"loss:sum": float(sum(output["loss"] for output in outputs))}
-        has_logit_tokens = bool(outputs) and all("logit_tokens" in output for output in outputs)
-        total_logit_tokens = sum(int(output["logit_tokens"]) for output in outputs) if has_logit_tokens else None
-        if has_logit_tokens and total_logit_tokens and all("z_loss_sum" in output for output in outputs):
-            z_loss_mean = float(sum(float(output["z_loss_sum"]) for output in outputs) / total_logit_tokens)
-            if math.isfinite(z_loss_mean):
-                metrics["z_loss:mean"] = z_loss_mean
-        if outputs and all("logit_max_abs" in output for output in outputs):
-            if total_logit_tokens is None or total_logit_tokens > 0:
-                max_abs = float(max(float(output["logit_max_abs"]) for output in outputs))
-                if math.isfinite(max_abs):
-                    metrics["logit_max_abs:max"] = max_abs
-        if outputs and all("mis_seq_active" in output and "mis_seq_masked" in output for output in outputs):
-            total_seq_active = sum(float(output["mis_seq_active"]) for output in outputs)
-            if total_seq_active > 0.0:
-                metrics["mis_seq_masked_frac:mean"] = float(
-                    sum(float(output["mis_seq_masked"]) for output in outputs) / total_seq_active
-                )
-        if outputs and all("mis_token_active" in output and "mis_token_masked" in output for output in outputs):
-            total_tok_active = sum(float(output["mis_token_active"]) for output in outputs)
-            if total_tok_active > 0.0:
-                metrics["mis_token_masked_frac:mean"] = float(
-                    sum(float(output["mis_token_masked"]) for output in outputs) / total_tok_active
-                )
-
         return {
             "type": "forward_backward",
             "loss_fn_output_type": "ArrayRecord",
             "loss_fn_outputs": loss_fn_outputs,
-            "metrics": metrics,
+            "metrics": aggregate_forward_backward_metrics(outputs),
         }
     if op == "sample":
         rendered = {"type": "sample", "sequences": result["sequences"]}

@@ -257,19 +257,29 @@ class _BaseMilesRuntime:
         if kv_namespace is not None:
             # prefixes cached under this key are reused only by requests that carry it
             request["extra_key"] = kv_namespace
+        tasks = [
+            asyncio.create_task(post(f"{self.router_url}/generate", _with_sample_seed(request, index)))
+            for index in range(payload["num_samples"])
+        ]
         try:
-            responses = await asyncio.gather(
-                *[
-                    post(f"{self.router_url}/generate", _with_sample_seed(request, index))
-                    for index in range(payload["num_samples"])
-                ]
-            )
-        except httpx.HTTPStatusError as error:
-            if 400 <= error.response.status_code < 500 and error.response.status_code not in (408, 429):
-                raise UserInputError(error.response.text) from error
-            return {"error": f"{error}: {error.response.text}"}
-        except httpx.HTTPError as error:
-            return {"error": str(error)}
+            outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        responses = []
+        for outcome in outcomes:
+            if isinstance(outcome, httpx.HTTPStatusError):
+                if 400 <= outcome.response.status_code < 500 and outcome.response.status_code not in (408, 429):
+                    raise UserInputError(outcome.response.text) from outcome
+                return {"error": f"{outcome}: {outcome.response.text}"}
+            if isinstance(outcome, httpx.HTTPError):
+                return {"error": str(outcome)}
+            if isinstance(outcome, BaseException):
+                raise outcome
+            responses.append(outcome)
         sequences = [_to_sequence(response) for response in responses]
         for sequence in sequences:
             if "error" in sequence:
@@ -459,16 +469,21 @@ def _to_sequence(response: dict) -> dict:
     }
 
 
-# Compatibility re-exports for modularized Full-FT runtime and server config helpers.
-from miles.tinker.full_ft_runtime import (  # noqa: E402, F401
-    FULL_FT_MANIFEST_FILENAME,
-    MilesFullFTRuntime,
-    commit_metadata_checkpoint,
-    commit_staged_checkpoint,
-    resolve_full_ft_checkpoint,
-)
-from miles.tinker.server_config import (  # noqa: E402, F401
-    SERVER_FINGERPRINT_FILENAME,
-    build_tinker_server_config,
-    write_tinker_audit_report,
-)
+_LAZY_REEXPORTS = {
+    "FULL_FT_MANIFEST_FILENAME": "miles.tinker.full_ft_runtime",
+    "MilesFullFTRuntime": "miles.tinker.full_ft_runtime",
+    "commit_metadata_checkpoint": "miles.tinker.full_ft_runtime",
+    "commit_staged_checkpoint": "miles.tinker.full_ft_runtime",
+    "resolve_full_ft_checkpoint": "miles.tinker.full_ft_runtime",
+    "SERVER_FINGERPRINT_FILENAME": "miles.tinker.server_config",
+    "build_tinker_server_config": "miles.tinker.server_config",
+    "write_tinker_audit_report": "miles.tinker.server_config",
+}
+
+
+def __getattr__(name: str):
+    if (module_name := _LAZY_REEXPORTS.get(name)) is not None:
+        import importlib
+
+        return getattr(importlib.import_module(module_name), name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

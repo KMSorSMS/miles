@@ -9,19 +9,17 @@ import shutil
 from pathlib import Path
 from typing import Literal
 
-from miles.backends.training_utils.checkpoint.adapter.commit import TENANT_FILENAME
-from miles.backends.training_utils.checkpoint.adapter.commit import OwnershipError as AdapterOwnershipError
-from miles.backends.training_utils.checkpoint.adapter.commit import (
-    UncommittedAdapterDir,
-    commit_adapter_dir,
-    resolve_adapter_dir,
-)
 from miles.tinker.core.types import OwnershipError, UserInputError
 from miles.tinker.runtime import (
+    TENANT_FILENAME,
+    AdapterOwnershipError,
+    UncommittedAdapterDir,
     _BaseMilesRuntime,
     _slot_failure,
+    commit_adapter_dir,
     delete_adapter,
     delete_retired_adapters,
+    resolve_adapter_dir,
     resolve_checkpoint_files,
 )
 
@@ -109,6 +107,8 @@ def resolve_full_ft_checkpoint(root: str, name: str, tenant: str | None) -> dict
         committed = resolve_adapter_dir(Path(root), name, tenant=tenant)
     except AdapterOwnershipError as error:
         raise OwnershipError(f"checkpoint {name!r} does not belong to this tenant") from error
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise UserInputError(f"cannot read checkpoint {name!r}: {error}") from error
     if committed is None:
         return None
     manifest_file = committed.path / FULL_FT_MANIFEST_FILENAME
@@ -182,10 +182,22 @@ class MilesFullFTRuntime(_BaseMilesRuntime):
         else:
             await self.trainer.clear_memory()
 
+    async def _resume_inference_health_monitoring(self) -> None:
+        prepare = getattr(self.inference_controller, "prepare_rollout", None)
+        if callable(prepare):
+            await prepare()
+
     async def _broadcast_weights(self, *, rollout_id: int) -> None:
         info = await self.inference_controller.start_update_weights()
+        if not info.snapshot_cell_id_to_hashes:
+            await self.inference_controller.abort_update_weights()
+            raise RuntimeError("Full-FT weight broadcast found no updatable inference engine cells")
         try:
             output = await self.trainer.update_weights(info=info, rollout_id=rollout_id)
+            if output.weight_version is None:
+                raise RuntimeError("Full-FT trainer update_weights returned weight_version=None")
+            if len(output.failed_cell_ids) >= len(info.snapshot_cell_id_to_hashes):
+                raise RuntimeError(f"Full-FT weight broadcast failed on all inference cells: {output.failed_cell_ids}")
         except BaseException:
             await self.inference_controller.abort_update_weights()
             raise
@@ -193,6 +205,7 @@ class MilesFullFTRuntime(_BaseMilesRuntime):
             snapshot_cell_id_to_hashes=info.snapshot_cell_id_to_hashes,
             failed_cell_ids=output.failed_cell_ids,
             collect_checksums=False,
+            weight_version=str(output.weight_version),
         )
 
     async def initial_weight_sync(self) -> None:
@@ -200,6 +213,7 @@ class MilesFullFTRuntime(_BaseMilesRuntime):
         await self._broadcast_weights(rollout_id=0)
         if self.offload_rollout:
             await self.inference_controller.onload_kv()
+        await self._resume_inference_health_monitoring()
         self.gpu_owner = "sampling"
 
     async def ensure_gpu_owner(self, target: Literal["sampling", "training"]) -> None:
@@ -227,6 +241,7 @@ class MilesFullFTRuntime(_BaseMilesRuntime):
         if self.offload_rollout:
             await self.inference_controller.onload_weights()
             await self.inference_controller.onload_kv()
+        await self._resume_inference_health_monitoring()
         self.gpu_owner = "sampling"
 
     async def sync_weights_to_sampler(self, *, weight_version: int) -> None:
@@ -243,16 +258,21 @@ class MilesFullFTRuntime(_BaseMilesRuntime):
                     await self._offload_trainer()
                     if self.offload_rollout:
                         await self.inference_controller.onload_weights()
+            elif self.offload_rollout:
+                # Keep colocated KV cache offloaded across weight broadcasts (#5681).
+                await self.inference_controller.offload_kv()
             else:
                 await self.inference_controller.flush_cache()
             await self._broadcast_weights(rollout_id=weight_version)
-            if was_training and self.offload_rollout:
+            if self.offload_rollout:
                 await self.inference_controller.onload_kv()
+            await self._resume_inference_health_monitoring()
             self.gpu_owner = "sampling"
             return
 
         # Disaggregated GPUs: WeightUpdater owns pause_generation -> flush_cache -> broadcast -> continue_generation.
         await self._broadcast_weights(rollout_id=weight_version)
+        await self._resume_inference_health_monitoring()
         self.gpu_owner = "sampling"
 
     async def abort_inflight_samples(self) -> None:

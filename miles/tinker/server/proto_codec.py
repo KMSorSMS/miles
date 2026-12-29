@@ -1,11 +1,9 @@
 """Translate Tinker SDK protobuf requests and results, including compressed requests."""
 
-import math
-
 import numpy as np
 
 from miles.tinker.core.types import UserInputError
-from miles.tinker.server.encoding import build_datum
+from miles.tinker.server.encoding import aggregate_forward_backward_metrics, build_datum
 from tinker.proto import tinker_public_pb2 as public_pb
 
 PROTO_CONTENT_TYPE = "application/x-protobuf"
@@ -98,30 +96,8 @@ def encode_forward_backward_output(result: dict) -> bytes:
     message = public_pb.ForwardBackwardOutput()
     message.loss_fn_output_type = "ArrayRecord"
     outputs = result["outputs"]
-    message.metrics["loss:sum"] = float(sum(output["loss"] for output in outputs))
-    has_logit_tokens = bool(outputs) and all("logit_tokens" in output for output in outputs)
-    total_logit_tokens = sum(int(output["logit_tokens"]) for output in outputs) if has_logit_tokens else None
-    if has_logit_tokens and total_logit_tokens and all("z_loss_sum" in output for output in outputs):
-        z_loss_mean = float(sum(float(output["z_loss_sum"]) for output in outputs) / total_logit_tokens)
-        if math.isfinite(z_loss_mean):
-            message.metrics["z_loss:mean"] = z_loss_mean
-    if outputs and all("logit_max_abs" in output for output in outputs):
-        if total_logit_tokens is None or total_logit_tokens > 0:
-            max_abs = float(max(float(output["logit_max_abs"]) for output in outputs))
-            if math.isfinite(max_abs):
-                message.metrics["logit_max_abs:max"] = max_abs
-    if outputs and all("mis_seq_active" in output and "mis_seq_masked" in output for output in outputs):
-        total_seq_active = sum(float(output["mis_seq_active"]) for output in outputs)
-        if total_seq_active > 0.0:
-            message.metrics["mis_seq_masked_frac:mean"] = float(
-                sum(float(output["mis_seq_masked"]) for output in outputs) / total_seq_active
-            )
-    if outputs and all("mis_token_active" in output and "mis_token_masked" in output for output in outputs):
-        total_tok_active = sum(float(output["mis_token_active"]) for output in outputs)
-        if total_tok_active > 0.0:
-            message.metrics["mis_token_masked_frac:mean"] = float(
-                sum(float(output["mis_token_masked"]) for output in outputs) / total_tok_active
-            )
+    for key, value in aggregate_forward_backward_metrics(outputs).items():
+        message.metrics[key] = value
 
     fields = [
         ("loss:sum", [np.asarray([output["loss"]], dtype=np.float32) for output in outputs]),

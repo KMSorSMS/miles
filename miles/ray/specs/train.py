@@ -248,6 +248,11 @@ def compute_trainer_env_vars(args, ctx: WorkerLaunchContext, *, fp8_scales: str)
         # DeepEP/NVSHMEM's internal NCCL conflicts with our NCCL and hangs under CUDA graphs.
         "NVSHMEM_DISABLE_NCCL": os.environ.get("NVSHMEM_DISABLE_NCCL", "1"),
         "NVTE_FP8_BLOCK_SCALING_FP32_SCALES": fp8_scales,
+        **{
+            key: val
+            for key in ("TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR")
+            if (val := os.environ.get(key)) is not None
+        },
         **{name: "1" for name in NOSET_VISIBLE_DEVICES_ENV_VARS_LIST},
         **deterministic_env,
         **args.train_env_vars,
@@ -263,6 +268,8 @@ def compute_trainer_env_vars(args, ctx: WorkerLaunchContext, *, fp8_scales: str)
 
         env_vars["LD_PRELOAD"] = dynlib_path
         env_vars["TMS_INIT_ENABLE"] = "1"
+        # Avoid torch.compile / Inductor worker-pool fork deadlocks under LD_PRELOAD memory-saver hooks.
+        env_vars.setdefault("TORCHINDUCTOR_COMPILE_THREADS", os.environ.get("TORCHINDUCTOR_COMPILE_THREADS", "1"))
         if args.offload_train_target == "disk":
             assert b"TMS_INIT_ENABLE_DISK_BACKUP" in Path(dynlib_path).read_bytes(), (
                 f"{dynlib_path} has no disk backend; reinstall torch_memory_saver at the commit "

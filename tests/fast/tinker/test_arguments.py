@@ -126,11 +126,49 @@ class TestTinkerFullFTArguments:
             ({"offload_optimizer_states": True}, "--offload-optimizer-states"),
             ({"pause_generation_mode": "in_place"}, "in_place"),
             ({"tinker_sampler_drain_timeout_s": 0.0}, "positive"),
+            ({"offload_train": True, "colocate": False}, "--colocate"),
+            ({"offload_rollout": True, "colocate": False}, "--colocate"),
+            ({"debug_disable_optimizer": True}, "--debug-disable-optimizer"),
+            ({"stream_optimizer_state_to_disk": True}, "--stream-optimizer-state-to-disk"),
+            ({"optimizer": "sgd"}, "Adam"),
         ],
     )
     def test_full_ft_validate_rejects_incompatible_flags(self, overrides: dict, match: str) -> None:
         with pytest.raises(AssertionError, match=match):
             validate_tinker_args(self._full_ft_args(**overrides))
+
+    def test_raw_multi_lora_rejects_routed_moe_mlp_and_allows_attn_unembed(self, tmp_path) -> None:
+        import json
+
+        hf_dir = tmp_path / "Qwen4-35B-A3B"
+        hf_dir.mkdir()
+        (hf_dir / "config.json").write_text(
+            json.dumps({"model_type": "qwen4_moe", "num_experts": 256, "layer_types": ["linear_attention", "full_attention"]})
+        )
+        base_kwargs = dict(
+            tinker_training_mode="lora",
+            megatron_to_hf_mode="raw",
+            hf_checkpoint=str(hf_dir),
+            tinker_lora_groups=["attn", "mlp"],
+            raw_megatron=Namespace(base_args={"context_parallel_size": 1}),
+        )
+        with pytest.raises(AssertionError, match="routed MoE experts"):
+            validate_tinker_args(_tinker_args(**base_kwargs))
+
+        # attn + unembed is supported cleanly for Qwen4-35B-A3B raw Multi-LoRA
+        validate_tinker_args(_tinker_args(**{**base_kwargs, "tinker_lora_groups": ["attn", "unembed"]}))
+
+        # linear_attention + CP > 1 fails fast
+        with pytest.raises(AssertionError, match="context_parallel_size"):
+            validate_tinker_args(
+                _tinker_args(
+                    **{
+                        **base_kwargs,
+                        "tinker_lora_groups": ["attn"],
+                        "raw_megatron": Namespace(base_args={"context_parallel_size": 2}),
+                    }
+                )
+            )
 
     @pytest.mark.parametrize(
         "world_size,extra_cli",

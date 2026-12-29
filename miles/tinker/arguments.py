@@ -36,10 +36,22 @@ def _megatron_base_args(args) -> Mapping[str, Any]:
 def _sglang_lora_backend(args) -> str | None:
     if isinstance(args, (Namespace, SimpleNamespace)):
         sglang = vars(args).get("sglang")
-        if sglang is not None:
-            return sglang.common_value("lora_backend")
+        if sglang is not None and hasattr(sglang, "common_value"):
+            try:
+                return sglang.common_value("lora_backend")
+            except (KeyError, AttributeError, AssertionError):
+                return None
         return vars(args).get("sglang_lora_backend")
-    return args.sglang.common_value("lora_backend")
+    try:
+        return args.sglang.common_value("lora_backend")
+    except (KeyError, AttributeError, AssertionError):
+        return None
+
+
+def _arg_get(args, name: str, default: Any = None) -> Any:
+    if isinstance(args, (Namespace, SimpleNamespace)):
+        return vars(args).get(name, default)
+    return getattr(args, name, default)
 
 
 def _train_env_vars(args) -> Mapping[str, Any]:
@@ -127,13 +139,60 @@ def validate_tinker_args(args):
         assert not megatron_args.get(
             "offload_optimizer_states", False
         ), "Full-FT Tinker does not support --offload-optimizer-states"
+        assert not _arg_get(args, "debug_disable_optimizer", False), "Full-FT Tinker requires an enabled optimizer"
+        assert not _arg_get(
+            args, "stream_optimizer_state_to_disk", False
+        ), "Full-FT Tinker does not support --stream-optimizer-state-to-disk"
+        assert not _arg_get(args, "indep_dp", False), "Full-FT Tinker does not support --indep-dp"
+        optimizer_name = megatron_args.get("optimizer")
+        if optimizer_name is not None:
+            assert str(optimizer_name).lower() == "adam", (
+                f"Full-FT Tinker only implements Adam semantics; got --optimizer {optimizer_name!r}"
+            )
+        colocate = bool(_arg_get(args, "colocate", False))
+        assert (
+            not _arg_get(args, "offload_train", False) or colocate
+        ), "Full-FT Tinker requires --colocate when --offload-train is set"
+        assert (
+            not _arg_get(args, "offload_rollout", False) or colocate
+        ), "Full-FT Tinker requires --colocate when --offload-rollout is set"
         assert args.pause_generation_mode != "in_place", (
             "Full-FT Tinker cannot use --pause-generation-mode in_place "
             "(KV cache must be invalidated after weight updates)"
         )
         assert args.tinker_sampler_drain_timeout_s > 0, "--tinker-sampler-drain-timeout-s must be positive"
+    elif _arg_get(args, "megatron_to_hf_mode", "bridge") == "raw":
+        hf_checkpoint = _arg_get(args, "hf_checkpoint")
+        tinker_groups = _arg_get(args, "tinker_lora_groups") or ()
+        if hf_checkpoint:
+            from pathlib import Path
+
+            cfg_file = Path(hf_checkpoint) / "config.json"
+            if cfg_file.is_file():
+                from miles.utils.hf_utils.config import load_hf_config
+                from miles.utils.lora.hf_lora_targets import get_hf_lora_targets
+
+                hf_dict = load_hf_config(hf_checkpoint).to_dict()
+                layout = get_hf_lora_targets(hf_dict)
+                if "mlp" in tinker_groups and any(".experts." in target for target in layout.mlp):
+                    raise AssertionError(
+                        "Native Multi-LoRA (--megatron-to-hf-mode raw) does not yet support routed MoE experts "
+                        "in the 'mlp' group; pass --target-modules attn or --target-modules attn,unembed "
+                        "(or use --tinker-training-mode full_ft)"
+                    )
+                text_cfg = hf_dict.get("text_config") or hf_dict
+                layer_types = text_cfg.get("layer_types") or ()
+                if "linear_attention" in layer_types and int(megatron_args.get("context_parallel_size", 1) or 1) > 1:
+                    raise AssertionError(
+                        "Native Multi-LoRA with linear_attention layers requires --context-parallel-size 1"
+                    )
 
     if _tinker_deterministic(args):
+        raw_megatron = _arg_get(args, "raw_megatron")
+        if raw_megatron is not None:
+            assert megatron_args.get(
+                "deterministic_mode", False
+            ), "--tinker-deterministic requires --deterministic-mode"
         assert not megatron_args.get(
             "overlap_grad_reduce", False
         ), "--tinker-deterministic cannot be combined with --overlap-grad-reduce"

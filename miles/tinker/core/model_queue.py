@@ -33,10 +33,11 @@ class PendingRequest:
 
 
 class ModelRequestQueue:
-    def __init__(self, model_id: str, tenant: str, slot: int) -> None:
+    def __init__(self, model_id: str, tenant: str, slot: int, *, ready: bool = True) -> None:
         self.model_id = model_id
         self.tenant = tenant
         self.slot = slot
+        self.ready = ready
         # seq_ids are 1-based
         self.last_enqueued_seq_id = 0
         self.pending_by_seq: dict[int, Command] = {}

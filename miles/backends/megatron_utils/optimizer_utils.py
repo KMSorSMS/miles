@@ -158,73 +158,37 @@ def _check_optimizer_state_empty(optimizer: MegatronOptimizer, *, using_pytorch_
         assert checked_state_keys == (set() if using_pytorch_optimizer else {"exp_avg", "exp_avg_sq"})
 
 
-def ensure_hdo_state_initialized_on_cpu(optimizer: MegatronOptimizer) -> None:
-    """Populate zeroed HybridDeviceOptimizer states before checkpoint load or save.
+def ensure_hdo_state_initialized_on_cpu(optimizer: MegatronOptimizer) -> list[object]:
+    """Populate zeroed HybridDeviceOptimizer states on each inner master's native device.
 
-    Serves two safety invariants for ``HybridDeviceOptimizer``:
-      1. Before ``load_checkpoint``, Megatron's ``DistributedOptimizer.load_state_dict()``
-         allocates throwaway dummy state tensors on CUDA when ``len(inner.state) == 0``,
-         which spikes GPU HBM by ~54 GB on 27B TP=4 and OOMs even with CPU offload.
-      2. Before ``save_checkpoint``, if no ``optim_step`` has run yet (e.g. skipped step 0
-         or post-reset save), Megatron raises ``KeyError: 'master_param'`` when
-         ``inner.state`` is empty.
-
-    Uses ``torch.zeros`` on each master parameter's native device, sets ``step=0``, and
-    reuses ``inner.param_to_inner_param[param]`` as ``master_param`` when compatible so
-    it avoids redundant +27 GB CPU allocations and preserves exact master weights.
+    Matches upstream ``lora.utils._init_zero_hdo_state`` semantics so Megatron's
+    ``DistributedOptimizer.load_state_dict()`` / ``save_checkpoint()`` never runs
+    ``dummy_step`` or allocates throwaway CUDA buffers when ``hdo.state`` is empty.
+    Returns the list of HDO instances initialized so callers performing step-0 saves
+    can clear temporary zero states afterward instead of retaining host RAM.
     """
     from megatron.core.optimizer.cpu_offloading.hybrid_optimizer import HybridDeviceOptimizer
 
+    initialized: list[object] = []
     for sub_opt in non_stub_optimizers(optimizer):
         inner = sub_opt.optimizer
         if not isinstance(inner, HybridDeviceOptimizer) or len(inner.state) > 0:
             continue
 
-        cfg = sub_opt.config
-        param_to_inner = getattr(
-            inner, "param_to_inner_param", None
-        )  # config-access-exempt: HybridDeviceOptimizer maps orig params to inner CPU/GPU master params
-        use_prec_aware = bool(
-            getattr(
-                cfg, "use_precision_aware_optimizer_no_fp8_or_ds_fp8", False
-            )  # config-access-exempt: OptimizerConfig exposes precision-aware flag
-        )
-        store_rem = bool(
-            getattr(cfg, "store_param_remainders", False)  # config-access-exempt: OptimizerConfig flag
-        )
-        is_bf16 = bool(
-            getattr(cfg, "bf16", False)  # config-access-exempt: OptimizerConfig flag
-        )
-        main_params_dtype = getattr(
-            cfg, "main_params_dtype", torch.float32
-        )  # config-access-exempt: OptimizerConfig dtype
-        exp_avg_dtype = getattr(
-            cfg, "exp_avg_dtype", torch.float32
-        )  # config-access-exempt: OptimizerConfig dtype
-        exp_avg_sq_dtype = getattr(
-            cfg, "exp_avg_sq_dtype", torch.float32
-        )  # config-access-exempt: OptimizerConfig dtype
-
-        for pgroup in inner.param_groups:
-            for sharded_param in pgroup.get("params", ()):
-                if not isinstance(sharded_param, torch.Tensor):
-                    continue
-                master = (
-                    param_to_inner.get(sharded_param, sharded_param)
-                    if isinstance(param_to_inner, dict)
-                    else sharded_param
-                )
-                target_dev = master.device
-                numel = master.numel()
-                tensors: dict[str, torch.Tensor] = {
-                    "step": torch.tensor(0.0),
-                    "exp_avg": torch.zeros((numel,), dtype=exp_avg_dtype, device=target_dev),
-                    "exp_avg_sq": torch.zeros((numel,), dtype=exp_avg_sq_dtype, device=target_dev),
-                }
-                if use_prec_aware:
-                    master_dtype = torch.int16 if (store_rem and is_bf16) else main_params_dtype
-                    if master.dtype == master_dtype:
-                        tensors["master_param"] = master.detach().reshape(-1)
-                    else:
-                        tensors["master_param"] = torch.zeros((numel,), dtype=master_dtype, device=target_dev)
-                inner.state[sharded_param] = tensors
+        for child_opt in inner.sub_optimizers:
+            per_param_step = isinstance(child_opt, (torch.optim.Adam, torch.optim.AdamW))
+            for pgroup in child_opt.param_groups:
+                for master in pgroup.get("params", ()):
+                    if not isinstance(master, torch.Tensor):
+                        continue
+                    orig_param = inner.inner_param_to_orig_param[master]
+                    state: dict[str, torch.Tensor] = {
+                        "exp_avg": torch.zeros_like(master),
+                        "exp_avg_sq": torch.zeros_like(master),
+                        "master_param": master,
+                    }
+                    if per_param_step:
+                        state["step"] = torch.tensor(0.0)
+                    inner.state[orig_param] = state
+        initialized.append(inner)
+    return initialized

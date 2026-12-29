@@ -58,7 +58,7 @@ def load_slot(
     return slot_optimizer
 
 
-def unload_slot(adapter_slots: BridgeAdapterSlots, slot_optimizer: SlotOptimizer) -> None:
+def unload_slot(adapter_slots: BridgeAdapterSlots | NativeAdapterSlots, slot_optimizer: SlotOptimizer) -> None:
     """The caller drops the instance afterwards; its state dies with it."""
     adapter_slots.clear(slot_optimizer.slot)
     slot_optimizer.zero_grads()

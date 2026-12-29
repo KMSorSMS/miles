@@ -651,7 +651,11 @@ def compute_entropy_and_logit_stats_from_logits(
             vocab_parallel_logits if n_unpadded == shard_size else vocab_parallel_logits[..., :n_unpadded]
         )
         logits_max = valid_logits.max(dim=-1, keepdim=True).values
-        local_max_abs = valid_logits.abs().amax() if valid_logits.numel() > 0 else vocab_parallel_logits.new_zeros((), dtype=torch.float32)
+        if valid_logits.numel() > 0:
+            # Avoid allocating a full [chunk, V] FP32 tensor via valid_logits.abs().
+            local_max_abs = torch.maximum(logits_max.amax().abs(), valid_logits.amin().abs())
+        else:
+            local_max_abs = vocab_parallel_logits.new_zeros((), dtype=torch.float32)
     else:
         valid_logits = None
         logits_max = torch.full(
@@ -681,7 +685,8 @@ def compute_entropy_and_logit_stats_from_logits(
 
     if valid_logits is not None:
         softmax_logits = normalized_exp_logits.div_(normalized_sum_exp_logits)
-        sum_softmax_times_logits = (softmax_logits * valid_logits).sum(dim=-1, keepdim=True)
+        # Reuse softmax_logits in-place (detached temporary) to avoid another [chunk, V] FP32 allocation.
+        sum_softmax_times_logits = softmax_logits.mul_(valid_logits).sum(dim=-1, keepdim=True)
     else:
         sum_softmax_times_logits = torch.zeros(
             (*vocab_parallel_logits.shape[:-1], 1),
@@ -1303,7 +1308,15 @@ def calculate_log_probs_and_entropy(
                 debug_unified_grad_fused_logprob=debug_unified_grad_fused_logprob,
             )
             if with_entropy:
-                entropy = compute_entropy(logits)
+                if not entropy_requires_grad and logits.size(0) > 256:
+                    # Bound detached full-vocab FP32 entropy/logit-stat temporaries (critical for 248K+ vocabs at TP=1).
+                    entropys = [
+                        compute_entropy(logits[start : start + 256])
+                        for start in range(0, logits.size(0), 256)
+                    ]
+                    entropy = torch.cat(entropys, dim=0)
+                else:
+                    entropy = compute_entropy(logits)
     else:
         log_prob = logits.new_zeros((0,), dtype=torch.float32)
         if with_entropy:

@@ -333,6 +333,9 @@ class InferenceEngineSpec(BaseCommandSpec):
             ctx.args,
             pp_size=self.server_group_config.pp_size,
             health_check_timeout_seconds=self.partial_static_meta.values["health_check_timeout_seconds"],
+            enable_deterministic_inference=bool(
+                ctx.args.sglang.get_value("enable_deterministic_inference", group=self.server_group_config)
+            ),
         )
         if (dynamo := ctx.args.dynamo_config) is not None:
             envs = (
@@ -478,7 +481,13 @@ def _compute_spec_inference_engine(
     )
 
 
-def compute_inference_engine_env_vars(args, *, pp_size: int, health_check_timeout_seconds: int) -> dict[str, str]:
+def compute_inference_engine_env_vars(
+    args,
+    *,
+    pp_size: int,
+    health_check_timeout_seconds: int,
+    enable_deterministic_inference: bool | None = None,
+) -> dict[str, str]:
     env_vars = {name: "1" for name in NOSET_VISIBLE_DEVICES_ENV_VARS_LIST} | {
         key: os.environ.get(key, default_val)
         for key, default_val in {
@@ -498,6 +507,9 @@ def compute_inference_engine_env_vars(args, *, pp_size: int, health_check_timeou
             "SGLANG_EXPOSE_OWN_ENV_VARS": "1",
         }.items()
     }
+    for passthrough_key in ("SGLANG_DISABLE_MULTIMEM_AG", "TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR"):
+        if (val := os.environ.get(passthrough_key)) is not None:
+            env_vars[passthrough_key] = val
     # The cell's startup probe waits on this same budget.
     env_vars["SGLANG_HEALTH_CHECK_TIMEOUT"] = str(health_check_timeout_seconds)
     if args.sglang_pp_layer_partition is not None and pp_size > 1:
@@ -506,7 +518,12 @@ def compute_inference_engine_env_vars(args, *, pp_size: int, health_check_timeou
         from miles.utils import dumper_utils
 
         env_vars.update(dumper_utils.get_sglang_env(args))
-    if args.sglang.common_value("enable_deterministic_inference"):
+    if enable_deterministic_inference is None:
+        try:
+            enable_deterministic_inference = bool(args.sglang.common_value("enable_deterministic_inference"))
+        except (KeyError, AttributeError, AssertionError):
+            enable_deterministic_inference = False
+    if enable_deterministic_inference:
         # Deterministic inference requires strict batch-invariant matmul (no fallback variant),
         # no JIT DeepGEMM, fixed FlashInfer prefill split tile, cuBLAS workspace, no NVLS, and fixed hash seed.
         # Leave NCCL_ALGO unset so SGLang's own attention_hook configures allreduce:tree under TP>1.

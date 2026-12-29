@@ -13,7 +13,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import NamedTuple
 
-from miles.tinker.core.backend import GatewayBackend, PublishedSampler, SavedCheckpoint, SavedExternal
+from miles.tinker.core.backend import GatewayBackend, PublishedSampler, SampleTarget, SavedCheckpoint, SavedExternal
 from miles.tinker.core.checkpoint_expiry import CheckpointExpiry
 from miles.tinker.core.future import RequestFuture, RequestFutureStore
 from miles.tinker.core.input_validation import (
@@ -105,6 +105,7 @@ class TinkerService:
         self._downloads: dict[str, _Download] = {}
         # the token handed out per checkpoint commit, so repeated requests reuse it; a replaced one lives to its expiry
         self._download_tokens: dict[tuple[str, str, str], str] = {}
+        self._gateway_backend.set_drain_timeout_handler(self._cancel_inflight_samples_for_drain)
 
     @property
     def gateway_backend(self) -> GatewayBackend:
@@ -164,12 +165,13 @@ class TinkerService:
             while True:
                 if self._background_error is not None:
                     raise self._background_error
-                if self._draining:
-                    logger.info("tinker gateway drain complete; stopping dispatcher cleanly")
-                    break
                 # unit selection shares the critical section with execution, so
-                # lease expiry cannot reclaim a model queue between the two
+                # lease expiry cannot reclaim a model queue between the two, and
+                # graceful drain waits for any active create/unload/step to finish cleanly.
                 async with self._trainer_lock:
+                    if self._draining:
+                        logger.info("tinker gateway drain complete; stopping dispatcher cleanly")
+                        break
                     rejections = self.scheduler.ready_rejections()
                     if rejections:
                         for model_queue, pending in rejections:
@@ -230,6 +232,8 @@ class TinkerService:
 
     def create_model(self, tenant: str, payload: dict) -> tuple[str, str]:
         """Two-phase like every command: allocate now, initialize the slot behind the future."""
+        if self._draining:
+            raise UserInputError("gateway is draining for shutdown; retry after restart")
         session = self._session_for(tenant, payload["session_id"])
         model_seq_id = validate_seq_id(payload["model_seq_id"], "model_seq_id", minimum=0)
         if (previous := session.models_by_seq.get(model_seq_id)) is not None:
@@ -262,7 +266,7 @@ class TinkerService:
             user_metadata=payload.get("user_metadata"),
         )
         self.models[model_id] = record
-        self.scheduler.add_model_queue(ModelRequestQueue(model_id, tenant, slot))
+        self.scheduler.add_model_queue(ModelRequestQueue(model_id, tenant, slot, ready=False))
         task = asyncio.create_task(self._run_create_model(record))
         self._create_tasks.add(task)
         task.add_done_callback(self._create_tasks.discard)
@@ -279,10 +283,14 @@ class TinkerService:
             if failure is not None:
                 await self._close_model(record.model_id, failure["error"], failure.get("error_category", "server"))
                 return
+            self.scheduler.model_queue(record.model_id).ready = True
+            self._wake.set()
             self.futures.resolve(record.create_request_id, {"op": "create_model", "model_id": record.model_id})
 
     def create_model_from_state(self, tenant: str, payload: dict) -> tuple[str, str]:
-        """Single-step create-via-load-weights used when client_config advertises create_model_via_load_weights."""
+        """Single-step create-via-load-weights used by Tinker SDK create_training_client_from_state*."""
+        if self._draining:
+            raise UserInputError("gateway is draining for shutdown; retry after restart")
         if not self._gateway_backend.supports_create_via_load_weights:
             raise UserInputError("this gateway does not create models via load_weights")
         session = self._session_for(tenant, payload["session_id"])
@@ -295,6 +303,7 @@ class TinkerService:
         base_model = payload.get("base_model")
         if base_model is not None and base_model != self.config.base_model:
             raise UserInputError(f"this gateway serves {self.config.base_model!r}, not {base_model!r}")
+        spec = self._gateway_backend.resolve_create_from_state_spec(tenant, payload)
         if not self.free_slots:
             raise UserInputError(f"no free adapter slots (capacity {self.config.n_slots})")
         slot = min(self.free_slots)
@@ -309,14 +318,15 @@ class TinkerService:
             tenant=tenant,
             slot=slot,
             base_model=self.config.base_model,
-            lora_rank=None,
-            lora_alpha=None,
+            lora_rank=spec.lora_rank,
+            lora_alpha=spec.lora_alpha,
             create_request_id=future.request_id,
-            is_lora=False,
+            lora_seed=spec.lora_seed,
+            is_lora=spec.is_lora,
             user_metadata=payload.get("user_metadata"),
         )
         self.models[model_id] = record
-        self.scheduler.add_model_queue(ModelRequestQueue(model_id, tenant, slot))
+        self.scheduler.add_model_queue(ModelRequestQueue(model_id, tenant, slot, ready=False))
         task = asyncio.create_task(self._run_create_model_from_state(record, payload))
         self._create_tasks.add(task)
         task.add_done_callback(self._create_tasks.discard)
@@ -339,6 +349,8 @@ class TinkerService:
                 await self._close_model(record.model_id, failure["error"], category)
                 return
             record.slot_initialized = True
+            self.scheduler.model_queue(record.model_id).ready = True
+            self._wake.set()
             self.futures.resolve(
                 record.create_request_id,
                 {"op": "load_state", "path": load_payload["path"], "model_id": record.model_id},
@@ -346,6 +358,8 @@ class TinkerService:
 
     def unload_model(self, tenant: str, model_id: str) -> str:
         """Explicitly unload an active model and free its slot behind an async future."""
+        if self._draining:
+            raise UserInputError("gateway is draining for shutdown; retry after restart")
         self.get_model(tenant, model_id)
         future = self.futures.create(model_id, tenant)
         task = asyncio.create_task(self._run_unload_model(model_id, future.request_id))
@@ -673,7 +687,9 @@ class TinkerService:
                         # the tenant deleted it through delete_checkpoint; the next inflight save publishes
                         outcome = {"error": f"inflight save {tinker_path!r} was deleted"}
                     else:
-                        outcome = await self.backend.publish_adapter(inflight_lora_name(record.model_id), export[2])
+                        outcome = await self._gateway_backend.publish_adapter(
+                            inflight_lora_name(record.model_id), export[2]
+                        )
                 inflight.publish_attempts += 1
                 inflight.publish_error = outcome.get("error")
                 if inflight.publish_error is not None:
@@ -687,7 +703,7 @@ class TinkerService:
 
     async def _engines_hold_inflight_adapter(self, inflight: InflightState) -> bool:
         """No engine joined or restarted since the last publication."""
-        return await self.backend.engine_keys() <= inflight.engine_keys
+        return await self._gateway_backend.engine_keys() <= inflight.engine_keys
 
     async def _sample_inflight(self, payload: dict, record: ModelRecord, save: int) -> dict:
         """Sample the model's inflight adapter once every engine holding it holds ``save`` or a newer save."""
@@ -700,11 +716,10 @@ class TinkerService:
         ):
             return {"error": error}
         engine_keys = inflight.engine_keys
-        lora_name = inflight_lora_name(record.model_id)
-        kv_namespace = payload["sampling_session_id"]
+        target = SampleTarget(lora_name=inflight_lora_name(record.model_id), kv_namespace=payload["sampling_session_id"])
         refusal = None
         try:
-            result = await self.backend.sample(payload, lora_name, kv_namespace=kv_namespace)
+            result = await self._gateway_backend.sample(payload, target)
         except UserInputError as error:
             refusal = error
         if refusal is None and "error" not in result:
@@ -716,7 +731,7 @@ class TinkerService:
         # an engine that joined after the last publication does not know the adapter: load it there, sample again
         if (error := await self._publish_inflight(record, floor=save)) is not None:
             return {"error": error}
-        return await self.backend.sample(payload, lora_name, kv_namespace=kv_namespace)
+        return await self._gateway_backend.sample(payload, target)
 
     async def _save_weights_external(self, record: ModelRecord, payload: dict) -> dict:
         saved = await self._gateway_backend.save_weights_external(
@@ -806,7 +821,9 @@ class TinkerService:
 
     async def _delete_checkpoint(self, tinker_path: str, root: str, name: str, tenant: str | None) -> None:
         """Requires the trainer and expiry locks; ``tenant`` None skips the ownership check (expiry)."""
-        await asyncio.to_thread(self._gateway_backend.delete_checkpoint, root, name, tenant)
+        await asyncio.to_thread(
+            self._gateway_backend.delete_checkpoint, root, name, tenant, tinker_path=tinker_path
+        )
         await asyncio.to_thread(self.expiry.drop, tinker_path)
         self._delete_retired_outside_the_lock(root)
         logger.info(f"deleted checkpoint {tinker_path}")
@@ -896,6 +913,8 @@ class TinkerService:
         }
 
     def submit_sample(self, tenant: str, payload: dict) -> tuple[str, list[str]]:
+        if self._draining:
+            raise UserInputError("gateway is draining for shutdown; retry after restart")
         base_model = payload.get("base_model")
         if base_model is not None and base_model != self.config.base_model:
             raise UserInputError(f"this gateway serves {self.config.base_model!r}, not {base_model!r}")
@@ -939,14 +958,18 @@ class TinkerService:
         ):
             raise UserInputError("deterministic mode requires an explicit sampling_params.seed when temperature > 0")
         # the shared sampling/training window takes precedence over the requested generation maximum
-        payload = payload | {
-            "sampling_params": params
-            | {
-                "max_tokens": min(
-                    params["max_tokens"], self.config.max_tokens_per_sample - len(payload["prompt_tokens"])
-                )
-            }
+        effective_params = params | {
+            "max_tokens": min(params["max_tokens"], self.config.max_tokens_per_sample - len(payload["prompt_tokens"]))
         }
+        if (
+            self.config.deterministic
+            and is_prompt_logprobs_probe
+            and params.get("seed") is None
+            and (temperature is None or temperature > 0)
+        ):
+            # Force greedy decoding on unseeded prompt_logprobs probes so the 1-token dummy sample is deterministic.
+            effective_params["temperature"] = 0.0
+        payload = payload | {"sampling_params": effective_params}
         target = (
             None
             if inflight is not None
@@ -1013,6 +1036,8 @@ class TinkerService:
             return
         entry = self._sample_tasks.get(request_id)
         if entry is not None:
+            # Settle synchronously before cancelling so cancellation prior to coroutine startup never strands the future.
+            self.futures.fail(request_id, "cancelled", "user")
             entry[0].cancel()
 
     async def _run_lease_sweeper(self) -> None:

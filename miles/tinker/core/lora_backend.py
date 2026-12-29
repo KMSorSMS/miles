@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 class MultiLoRAGatewayBackend:
     """Wraps a low-level LoRA runtime (MilesBackend or FakeBackend) under the GatewayBackend contract."""
 
-    supports_create_via_load_weights = False
+    supports_create_via_load_weights = True
 
     def __init__(self, runtime, config: GatewayConfig) -> None:
         self.runtime = runtime
@@ -35,6 +35,9 @@ class MultiLoRAGatewayBackend:
     @property
     def supports_inflight(self) -> bool:
         return self.config.supports_inflight
+
+    def set_drain_timeout_handler(self, handler: Callable[[], Awaitable[None]] | None) -> None:
+        del handler
 
     def client_config(self) -> dict:
         if self.config.deterministic:
@@ -62,8 +65,39 @@ class MultiLoRAGatewayBackend:
             return await self.runtime.load_slot(record.slot, record.lora_rank, record.lora_alpha, seed=record.lora_seed)
         return await self.runtime.load_slot(record.slot, record.lora_rank, record.lora_alpha)
 
+    def resolve_create_from_state_spec(self, tenant: str, payload: dict) -> ModelSpec:
+        source_id, kind, name = parse_tinker_path(payload["path"])
+        if kind != "weights":
+            raise UserInputError(f"cannot load {kind} into a training model; use a save_state checkpoint")
+        checkpoint_dir = resolve_checkpoint_dir(self.config.checkpoint_root, source_id, kind, name)
+        source_tenant = payload.get("weights_access_token")
+        if source_tenant is None:
+            source_tenant = tenant
+        committed = self.runtime.resolve_adapter(os.path.dirname(checkpoint_dir), name, source_tenant, source_id)
+        if committed is None:
+            source = read_checkpoint_metadata(checkpoint_dir, source_tenant, payload["path"])
+            groups = {
+                "train_attn": source["train_attn"],
+                "train_mlp": source["train_mlp"],
+                "train_unembed": source["train_unembed"],
+            }
+        else:
+            source = committed["parametrization"]
+            groups = self.runtime.lora_groups(source["target_modules"])
+        if source["base_model"] != self.config.base_model:
+            raise UserInputError(
+                f"checkpoint {payload['path']!r} has base_model={source['base_model']!r}; "
+                f"this gateway serves {self.config.base_model!r}"
+            )
+        lora_config = {"rank": source["lora_rank"], **groups}
+        validate_model_config(lora_config, self.config)
+        return ModelSpec(is_lora=True, lora_rank=source["lora_rank"], lora_alpha=source["lora_alpha"])
+
     async def init_model_from_state(self, record: ModelRecord, load_payload: dict) -> dict | None:
-        raise UserInputError("this gateway does not create models via load_weights")
+        outcome = await self.load_state(record, load_payload)
+        if isinstance(outcome, dict) and "error" in outcome:
+            return outcome
+        return None
 
     async def release_model(self, record: ModelRecord) -> dict | None:
         return await self.runtime.unload_slot(record.slot)
@@ -275,12 +309,25 @@ class MultiLoRAGatewayBackend:
         del tenant, model_path, sampling_session
 
     async def sample(self, payload: dict, target: SampleTarget) -> dict:
+        if target.kv_namespace is not None:
+            return await self.runtime.sample(
+                payload, target.lora_name, target.lora_path, kv_namespace=target.kv_namespace
+            )
         return await self.runtime.sample(payload, target.lora_name, target.lora_path)
+
+    async def engine_keys(self) -> frozenset[str]:
+        return await self.runtime.engine_keys()
+
+    async def publish_adapter(self, lora_name: str, lora_path: str) -> dict:
+        return await self.runtime.publish_adapter(lora_name, lora_path)
 
     def resolve_checkpoint_files(self, root: str, name: str, tenant: str | None) -> dict | None:
         return self.runtime.resolve_checkpoint_files(root, name, tenant)
 
-    def delete_checkpoint(self, root: str, name: str, tenant: str | None) -> None:
+    def delete_checkpoint(
+        self, root: str, name: str, tenant: str | None, *, tinker_path: str | None = None
+    ) -> None:
+        del tinker_path
         self.runtime.delete_adapter(root, name, tenant)
 
     def delete_retired(self, root: str) -> None:

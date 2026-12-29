@@ -236,6 +236,15 @@ def _collect_server_git(repo_dir: Path) -> dict[str, Any]:
     return info
 
 
+def _safe_common_value(sglang_cfg: Any, key: str, default: Any = None) -> Any:
+    if sglang_cfg is None or not hasattr(sglang_cfg, "common_value"):
+        return default
+    try:
+        return sglang_cfg.common_value(key)
+    except (KeyError, AttributeError, AssertionError):
+        return default
+
+
 def build_tinker_server_config(
     args,
     *,
@@ -286,7 +295,7 @@ def build_tinker_server_config(
                 "attention_backend",
                 "tokenizer_path",
             ):
-                val = sglang_cfg.common_value(k)
+                val = _safe_common_value(sglang_cfg, k)
                 if val is not None:
                     sglang_summary[k] = _sanitize_value(k, val)
 
@@ -306,9 +315,11 @@ def build_tinker_server_config(
         "tinker_gateway_deterministic": bool(_get("tinker_gateway_deterministic", False)),
         "deterministic_mode": bool(_mget("deterministic_mode", False)),
         "sglang_enable_deterministic_inference": bool(
-            sglang_cfg.common_value("enable_deterministic_inference")
-            if sglang_cfg is not None and hasattr(sglang_cfg, "common_value")
-            else sglang_summary.get("enable_deterministic_inference", False)
+            _safe_common_value(
+                sglang_cfg,
+                "enable_deterministic_inference",
+                sglang_summary.get("enable_deterministic_inference", False),
+            )
         ),
         "debug_deterministic_collective": bool(_get("debug_deterministic_collective", False)),
         "colocate": bool(_get("colocate", False)),
@@ -394,7 +405,7 @@ def write_tinker_audit_report(
         else bool(args.tinker_gateway_deterministic),
         "deterministic_mode": bool(megatron_base.get("deterministic_mode", False)),
         "sglang_enable_deterministic_inference": bool(
-            sglang_cfg.common_value("enable_deterministic_inference") if sglang_cfg is not None else False
+            _safe_common_value(sglang_cfg, "enable_deterministic_inference", False)
         ),
         "debug_deterministic_collective": bool(
             vars(args).get("debug_deterministic_collective", False)

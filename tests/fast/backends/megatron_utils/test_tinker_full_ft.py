@@ -409,38 +409,77 @@ def test_ensure_hdo_state_initialized_on_cpu() -> None:
     from megatron.core.optimizer.cpu_offloading.hybrid_optimizer import HybridDeviceOptimizer
     from miles.backends.megatron_utils.optimizer_utils import ensure_hdo_state_initialized_on_cpu
 
-    class _FakeHDO(HybridDeviceOptimizer):
-        def __init__(self, param):
-            self.state = {}
-            self.param_groups = [{"params": [param]}]
-
-    p_model = torch.nn.Parameter(torch.zeros(8, dtype=torch.bfloat16))
     p_shard = torch.nn.Parameter(torch.zeros(8, dtype=torch.bfloat16))
-    inner = _FakeHDO(p_shard)
-    sub_opt = SimpleNamespace(
-        optimizer=inner,
-        is_stub_optimizer=False,
-        config=SimpleNamespace(
-            exp_avg_dtype=torch.float32,
-            exp_avg_sq_dtype=torch.float32,
-            use_precision_aware_optimizer_no_fp8_or_ds_fp8=True,
-            store_param_remainders=True,
-            bf16=True,
-            main_params_dtype=torch.float32,
-        ),
-        gbuf_ranges=[{torch.bfloat16: [{"param_map": {p_model: {"gbuf_world": range(8)}}}]}],
-        model_param_group_index_map={p_model: (0, 0)},
-    )
+    master_cpu = torch.zeros(8, dtype=torch.float32)
+
+    class _FakeHDO(HybridDeviceOptimizer):
+        def __init__(self):
+            self.state = {}
+            self.param_groups = [{"params": [p_shard]}]
+            self.sub_optimizers = [SimpleNamespace(param_groups=[{"params": [master_cpu]}])]
+            self.inner_param_to_orig_param = {master_cpu: p_shard}
+
+    inner = _FakeHDO()
+    sub_opt = SimpleNamespace(optimizer=inner, is_stub_optimizer=False)
     chained = SimpleNamespace(chained_optimizers=[sub_opt])
 
-    ensure_hdo_state_initialized_on_cpu(chained)
+    initialized = ensure_hdo_state_initialized_on_cpu(chained)
 
+    assert initialized == [inner]
     assert p_shard in inner.state
     assert inner.state[p_shard]["exp_avg"].device.type == "cpu"
     assert inner.state[p_shard]["exp_avg"].shape == (8,)
     assert inner.state[p_shard]["exp_avg_sq"].device.type == "cpu"
-    assert inner.state[p_shard]["master_param"].dtype == torch.int16
-    assert inner.state[p_shard]["master_param"].device.type == "cpu"
+    assert inner.state[p_shard]["master_param"] is master_cpu
+    assert "step" not in inner.state[p_shard]
+
+
+def test_merge_unexported_base_shards_pure_and_mixed(tmp_path: Path) -> None:
+    safetensors_torch = pytest.importorskip("safetensors.torch")
+    from miles.backends.megatron_utils.tinker_actor import _merge_unexported_base_shards
+
+    base_dir = tmp_path / "base_hf"
+    staging_dir = tmp_path / "staging"
+    base_dir.mkdir()
+    staging_dir.mkdir()
+
+    # Pure frozen shard (e.g., Qwen4 PLE / visual) + mixed shard (one exported weight + one frozen weight)
+    safetensors_torch.save_file({"ple.weight": torch.ones(4)}, base_dir / "model-00001.safetensors")
+    safetensors_torch.save_file(
+        {"model.w": torch.zeros(4), "visual.w": torch.full((4,), 2.0)}, base_dir / "model-00002.safetensors"
+    )
+    (base_dir / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {"total_size": 48},
+                "weight_map": {
+                    "ple.weight": "model-00001.safetensors",
+                    "model.w": "model-00002.safetensors",
+                    "visual.w": "model-00002.safetensors",
+                },
+            }
+        )
+    )
+
+    # Megatron export only wrote trained "model.w" into staging_dir/model-00001.safetensors (colliding name!)
+    safetensors_torch.save_file({"model.w": torch.full((4,), 7.0)}, staging_dir / "model-00001.safetensors")
+    (staging_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {"total_size": 16}, "weight_map": {"model.w": "model-00001.safetensors"}})
+    )
+
+    _merge_unexported_base_shards(staging_dir, str(base_dir))
+
+    merged_index = json.loads((staging_dir / "model.safetensors.index.json").read_text())
+    wmap = merged_index["weight_map"]
+    assert set(wmap) == {"model.w", "ple.weight", "visual.w"}
+    assert wmap["model.w"] == "model-00001.safetensors"
+    assert wmap["ple.weight"] == "base-model-00001.safetensors"
+    assert wmap["visual.w"] == "model-base-extra-00001.safetensors"
+    assert torch.equal(safetensors_torch.load_file(staging_dir / wmap["model.w"])["model.w"], torch.full((4,), 7.0))
+    assert torch.equal(safetensors_torch.load_file(staging_dir / wmap["ple.weight"])["ple.weight"], torch.ones(4))
+    assert torch.equal(
+        safetensors_torch.load_file(staging_dir / wmap["visual.w"])["visual.w"], torch.full((4,), 2.0)
+    )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="HybridDeviceOptimizer requires CUDA")

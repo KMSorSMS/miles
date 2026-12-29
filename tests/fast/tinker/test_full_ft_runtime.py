@@ -140,12 +140,14 @@ class TestMilesFullFTRuntime:
         await rt.initial_weight_sync()
         names = [name for name, _ in trainer.calls]
         assert names == ["ic.start_update_weights", "trainer.update_weights", "ic.end_update_weights"]
+        assert trainer.calls[-1][1]["weight_version"] == "0"
         assert rt.gpu_owner == "sampling"
 
         trainer.calls.clear()
         await rt.sync_weights_to_sampler(weight_version=1)
         names = [name for name, _ in trainer.calls]
         assert names == ["ic.start_update_weights", "trainer.update_weights", "ic.end_update_weights"]
+        assert trainer.calls[-1][1]["weight_version"] == "1"
         assert "ic.pause_generation" not in names
 
     async def test_sync_aborts_inference_controller_on_trainer_failure(self) -> None:
@@ -236,6 +238,42 @@ class TestMilesFullFTRuntime:
         assert "ic.onload_weights" not in call_names
         assert "ic.onload_kv" not in call_names
         assert call_names[:2] == ["trainer.clear_memory", "trainer.offload"]
+
+    async def test_colocate_sync_while_sampling_offloads_and_reloads_kv_when_offload_rollout(self) -> None:
+        trainer = _FakeTrainer()
+        ic = _FakeInferenceController(trainer.calls)
+        rt = MilesFullFTRuntime(
+            trainer,
+            ic,
+            "http://router:30000",
+            colocate=True,
+            offload_train=True,
+            offload_rollout=True,
+        )
+        assert rt.gpu_owner == "sampling"
+        await rt.sync_weights_to_sampler(weight_version=3)
+        assert [name for name, _ in trainer.calls] == [
+            "ic.offload_kv",
+            "ic.start_update_weights",
+            "trainer.update_weights",
+            "ic.end_update_weights",
+            "ic.onload_kv",
+        ]
+        assert trainer.calls[3][1]["weight_version"] == "3"
+
+    async def test_broadcast_aborts_on_empty_cells_or_missing_weight_version(self) -> None:
+        trainer = _FakeTrainer()
+        ic = _FakeInferenceController(trainer.calls)
+
+        async def _empty_start():
+            trainer.calls.append(("ic.start_update_weights", {}))
+            return SimpleNamespace(snapshot_cell_id_to_hashes={})
+
+        ic.start_update_weights = _empty_start
+        rt = MilesFullFTRuntime(trainer, ic, "http://router:30000")
+        with pytest.raises(RuntimeError, match="no updatable inference engine cells"):
+            await rt.sync_weights_to_sampler(weight_version=1)
+        assert [name for name, _ in trainer.calls] == ["ic.start_update_weights", "ic.abort_update_weights"]
 
     async def test_state_rpcs_and_sample_omits_lora_path(self, monkeypatch: pytest.MonkeyPatch) -> None:
         sent_payloads: list[dict] = []

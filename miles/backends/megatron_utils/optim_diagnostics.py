@@ -530,9 +530,11 @@ def compute_pre_step_adam_g2v_ratio(sub_optimizers: Sequence[object]) -> float |
                     exp_avg_sq = st.get("exp_avg_sq")
                     if not isinstance(exp_avg_sq, torch.Tensor) or exp_avg_sq.numel() == 0:
                         continue
-                    grad = _get_param_grad(sub_opt, param)
-                    if grad is None and orig_param is not param:
-                        grad = _get_param_grad(sub_opt, orig_param)
+                    # Under HybridDeviceOptimizer, clipped GPU gradients live on orig_param.decoupled_grad
+                    # while inner CPU master param.grad retains a persistent zeroed pinned buffer.
+                    grad = _get_param_grad(sub_opt, orig_param) if orig_param is not param else None
+                    if grad is None:
+                        grad = _get_param_grad(sub_opt, param)
                     if grad is None or grad.numel() != exp_avg_sq.numel():
                         continue
                     seen_ids.add(id(param))
@@ -1102,7 +1104,7 @@ def compute_lora_ab_diagnostics(
                     a_param, "_lora_grad_sum_group", None
                 )  # config-access-exempt: Miles-native LoRA tags EP-replicated factors with _lora_grad_sum_group
                 == "ep"
-                or getattr(
+                and getattr(
                     b_param, "_lora_grad_sum_group", None
                 )  # config-access-exempt: Miles-native LoRA tags EP-replicated factors with _lora_grad_sum_group
                 == "ep"
@@ -1118,9 +1120,12 @@ def compute_lora_ab_diagnostics(
             )
             if spectral is not None:
                 if is_expert:
-                    expert_erank_sum += spectral[0]
-                    expert_srank_sum += spectral[1]
-                    expert_count += 1.0
+                    # Each EP rank evaluates its local shard of experts; scale by 1/ep_size so
+                    # the ep_group SUM gives every expert pair total weight 1.0 (matching dense pairs).
+                    weight = 1.0 if is_ep_replicated or ep_size <= 1 else 1.0 / float(ep_size)
+                    expert_erank_sum += spectral[0] * weight
+                    expert_srank_sum += spectral[1] * weight
+                    expert_count += weight
                 else:
                     dense_erank_sum += spectral[0]
                     dense_srank_sum += spectral[1]

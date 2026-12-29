@@ -152,8 +152,16 @@ class SamplerGate:
                         await asyncio.wait_for(self._readers_drained_event.wait(), timeout=drain_timeout_s)
                     except asyncio.TimeoutError:
                         if on_drain_timeout is not None:
-                            await on_drain_timeout()
-                            await self._readers_drained_event.wait()
+                            post_abort_timeout_s = max(min(drain_timeout_s, 30.0), 0.1)
+                            try:
+                                await asyncio.wait_for(on_drain_timeout(), timeout=post_abort_timeout_s)
+                                await asyncio.wait_for(
+                                    self._readers_drained_event.wait(), timeout=post_abort_timeout_s
+                                )
+                            except asyncio.TimeoutError as exc:
+                                raise TimeoutError(
+                                    f"active sampling readers did not finish after abort within {post_abort_timeout_s:.1f}s"
+                                ) from exc
                         else:
                             raise
             yield

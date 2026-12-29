@@ -274,7 +274,11 @@ def create_placement_groups(args) -> dict[str, PlacementGroupInfo]:
 
     num_gpus, rollout_offset = _get_placement_group_layout(args)
 
+    role_label_key = (os.environ.get("MILES_RAY_GPU_ROLE_LABEL") or "").strip() or None
+
     if num_gpus > 0 and (resolved := _resolve_accelerator_resource())[0] != "GPU":
+        if role_label_key:
+            raise ValueError("MILES_RAY_GPU_ROLE_LABEL is only supported for GPU placement groups")
         resource, alive_resources = resolved
         bundle_size = resolve_non_gpu_bundle_size(
             args, num_devices=num_gpus, rollout_offset=rollout_offset, resource_key=resource
@@ -285,7 +289,6 @@ def create_placement_groups(args) -> dict[str, PlacementGroupInfo]:
         )
     else:
         logger.info(f"Creating placement group with {num_gpus} GPUs...")
-        role_label_key = os.environ.get("MILES_RAY_GPU_ROLE_LABEL")
         if role_label_key:
             if args.colocate:
                 raise ValueError("MILES_RAY_GPU_ROLE_LABEL requires separate trainer and sampler GPUs")

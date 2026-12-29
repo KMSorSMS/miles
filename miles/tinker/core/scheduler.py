@@ -60,7 +60,7 @@ class RequestScheduler:
         return [
             (model_queue, model_queue.queue[0])
             for model_queue in self._model_queues.values()
-            if model_queue.queue and model_queue.queue[0].command.validation_error is not None
+            if model_queue.ready and model_queue.queue and model_queue.queue[0].command.validation_error is not None
         ]
 
     def schedule_next(self) -> BatchUnit | BarrierUnit | None:
@@ -92,6 +92,8 @@ class RequestScheduler:
     def _ready_datums(self) -> list[DatumRef]:
         datums = []
         for model_queue in self._model_queues.values():
+            if not model_queue.ready:
+                continue
             for request in model_queue.open_batch_run():
                 datums.extend(
                     DatumRef(model_queue, request, index)
@@ -103,7 +105,7 @@ class RequestScheduler:
         return [
             (model_queue, barrier)
             for model_queue in self._model_queues.values()
-            if (barrier := model_queue.ready_barrier()) is not None
+            if model_queue.ready and (barrier := model_queue.ready_barrier()) is not None
         ]
 
     @staticmethod

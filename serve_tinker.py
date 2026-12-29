@@ -45,10 +45,20 @@ async def serve(args, *, disposer: Disposer):
     ckpt_load_config = compute_trainer_ckpt_load_config(args, actor_config)
     assert ckpt_load_config is not None
     assert args.hf_checkpoint is not None, "Tinker requires --hf-checkpoint"
-    if mode == "lora" and args.megatron_to_hf_mode == "bridge":
-        assert ckpt_load_config.load == args.hf_checkpoint, "Tinker trainers and engines must load the same frozen HF base"
+    if mode == "lora":
+        assert not ckpt_load_config.resume_from_ckpt, "Tinker LoRA cannot resume base weights from --load"
+        if args.megatron_to_hf_mode == "bridge":
+            assert (
+                ckpt_load_config.load == args.hf_checkpoint
+            ), "Tinker trainers and engines must load the same frozen HF base"
+        else:
+            assert (
+                args.ref_load is not None and ckpt_load_config.load == args.ref_load
+            ), "Tinker LoRA in --megatron-to-hf-mode raw requires --ref-load <torch_dist>"
     else:
-        assert ckpt_load_config.load is not None, "Tinker --megatron-to-hf-mode raw requires --ref-load <torch_dist>"
+        assert (
+            ckpt_load_config.load is not None
+        ), "Full-FT Tinker requires a valid checkpoint load source (--hf-checkpoint or --ref-load)"
     full_hf_config = load_hf_config(args.hf_checkpoint)
     hf_config = full_hf_config.get_text_config()
     max_tokens_per_datum = hf_config.max_position_embeddings
@@ -162,8 +172,11 @@ async def serve(args, *, disposer: Disposer):
             trains_mlp="mlp" in args.tinker_lora_groups,
             trains_unembed="unembed" in args.tinker_lora_groups,
             # sglang rewrites a loaded adapter's slot in place only without pipeline parallelism; other models' engines
-            # never serve the gateway
-            supports_inflight=all(group.pp_size == 1 for group in args.sglang.models[0].server_groups),
+            # never serve the gateway. Disabled under strict deterministic mode since inflight updates mutate serving weights.
+            supports_inflight=(
+                not gateway_deterministic
+                and all(group.pp_size == 1 for group in args.sglang.models[0].server_groups)
+            ),
             deterministic=gateway_deterministic,
             default_lora_seed=default_lora_seed,
             server_config=server_cfg,
@@ -223,6 +236,8 @@ async def serve(args, *, disposer: Disposer):
             build_app(service), host=args.tinker_server_host, port=args.tinker_server_port, log_level="info"
         )
     )
+    # Prevent uvicorn.Server.serve() from overwriting our graceful drain SIGTERM/SIGINT handlers.
+    server.install_signal_handlers = lambda: None
     logger.info(f"tinker gateway ({mode}) serving {config.base_model} on :{args.tinker_server_port}")
     # supervise both: a crashed dispatcher must take the HTTP server down with it,
     # not keep answering /healthz while every training future pends forever

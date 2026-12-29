@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 from argparse import Namespace
 from collections.abc import Sequence
 from contextlib import AbstractContextManager, nullcontext
@@ -126,6 +127,27 @@ def _apply_adam_params(optimizer: MegatronOptimizer, adam_params: dict) -> float
             group["betas"] = betas
             group["eps"] = eps
             group["weight_decay"] = weight_decay * wd_mult
+        inner = getattr(
+            sub_opt, "optimizer", None
+        )  # config-access-exempt: Megatron optimizer wrappers expose .optimizer
+        sync_hdo = getattr(
+            inner, "_sync_hdo_param_groups_to_sub_optimizers", None
+        )  # config-access-exempt: HybridDeviceOptimizer syncs param_groups to CPU/GPU child optimizers
+        if callable(sync_hdo):
+            sync_hdo()
+        elif (
+            child_opts := getattr(
+                inner, "sub_optimizers", None
+            )  # config-access-exempt: HybridDeviceOptimizer exposes child sub_optimizers
+        ) is not None:
+            for child in child_opts:
+                for cgroup in child.param_groups:
+                    lr_mult = cgroup.get("lr_mult", 1.0)
+                    wd_mult = cgroup.get("wd_mult", 1.0)
+                    cgroup["lr"] = lr * lr_mult
+                    cgroup["betas"] = betas
+                    cgroup["eps"] = eps
+                    cgroup["weight_decay"] = weight_decay * wd_mult
 
     return grad_clip_norm
 
@@ -189,7 +211,8 @@ def full_ft_optim_step(
         else sub_opts
     )
     step = next_diagnostic_step(optimizer)
-    run_adam_diag = step == 1 or step % 10 == 0
+    diag_interval = int(os.environ.get("MILES_TINKER_ADAM_DIAG_INTERVAL", "10"))
+    run_adam_diag = diag_interval > 0 and (step == 1 or step % diag_interval == 0)
     pre_step_g2v_ratio = compute_pre_step_adam_g2v_ratio(diag_sub_opts) if run_adam_diag else None
 
     update_successful = optimizer.step_with_ready_grads()

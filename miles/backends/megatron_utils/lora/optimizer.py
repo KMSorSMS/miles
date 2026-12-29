@@ -48,6 +48,9 @@ def validate_multi_lora_optimizer_args(args: Namespace) -> None:
     )
     for config, flag in (
         (args.backend, "optimizer_cpu_offload"),
+        (args.backend, "use_precision_aware_optimizer"),
+        (args.backend, "chunked_optimizer_state_offload"),
+        (args.backend, "offload_optimizer_states"),
         (args, "stream_optimizer_state_to_disk"),
         (args, "rematerialize_param_from_master_weight"),
     ):

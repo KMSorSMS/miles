@@ -41,12 +41,16 @@ def _apply_mis_masks(
     advantages: list,
     masks: list[torch.Tensor],
     config: dict,
+    *,
+    include_zero_adv: bool = False,
 ) -> tuple[list[torch.Tensor], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
     """Apply opt-in Geo-Sequence MIS and/or Token-level ICEPOP masking (CP-safe, detached).
 
-    Active RL tokens are strictly ``(mask > 0) & (advantages != 0)`` so prompt tokens
-    (where clients place ``advantages == 0`` and ``sampling_logprobs == 0``) and
-    DP-padding datums (``mask == 0``) never distort sequence ratios or masking stats.
+    For standard RL objectives (IS/PPO/CISPO), active tokens are ``(mask > 0) & (advantages != 0)``
+    so prompt tokens (where clients place ``advantages == 0`` and ``sampling_logprobs == 0``)
+    and DP-padding datums (``mask == 0``) never distort sequence ratios or masking stats.
+    For objectives with a divergence penalty on zero-advantage tokens (DRO), ``include_zero_adv=True``
+    checks every ``mask > 0`` token so outlier tokens cannot leak through the penalty term.
     """
     num_datums = len(log_probs)
     device = log_probs[0].device if num_datums > 0 else torch.device("cpu")
@@ -57,7 +61,11 @@ def _apply_mis_masks(
     mis_veto_ratio = config.get("mis_veto_ratio")
     mis_token_low = config.get("mis_token_low")
     mis_token_high = config.get("mis_token_high")
+    log_seq_low = math.log(float(mis_seq_low)) if (mis_seq_low is not None and float(mis_seq_low) > 0.0) else None
+    log_seq_high = math.log(float(mis_seq_high)) if (mis_seq_high is not None and float(mis_seq_high) > 0.0) else None
     veto_log_thresh = math.log(float(mis_veto_ratio)) if mis_veto_ratio is not None else None
+    log_tok_low = math.log(float(mis_token_low)) if (mis_token_low is not None and float(mis_token_low) > 0.0) else None
+    log_tok_high = math.log(float(mis_token_high)) if (mis_token_high is not None and float(mis_token_high) > 0.0) else None
     check_seq = mis_seq_low is not None or mis_seq_high is not None or veto_log_thresh is not None
     check_tok = mis_token_low is not None or mis_token_high is not None
 
@@ -71,7 +79,7 @@ def _apply_mis_masks(
         zip(log_probs, batch["rollout_log_probs"], advantages, masks, strict=True)
     ):
         adv_t = _as_tensor_like(adv, log_prob)
-        active = (mask > 0) & (adv_t != 0)
+        active = (mask > 0) if include_zero_adv else ((mask > 0) & (adv_t != 0))
         delta = log_prob.detach().to(torch.float64) - _as_tensor_like(sampling_lp, log_prob).to(torch.float64)
         local_deltas.append(delta)
         local_active_masks.append(active)
@@ -79,7 +87,13 @@ def _apply_mis_masks(
             active_delta = delta[active]
             seq_sum_deltas[i] = active_delta.sum()
             seq_active_counts[i] = float(active_delta.numel())
-            seq_max_abs_deltas[i] = active_delta.abs().amax()
+            # Replace non-finite deltas with +inf so MAX all_reduce deterministically flags them across CP ranks.
+            safe_abs = torch.where(
+                torch.isfinite(active_delta),
+                active_delta.abs(),
+                torch.full_like(active_delta, float("inf")),
+            )
+            seq_max_abs_deltas[i] = safe_abs.amax()
 
     global_sum_deltas = seq_sum_deltas.clone()
     global_active_counts = seq_active_counts.clone()
@@ -89,7 +103,7 @@ def _apply_mis_masks(
         dist.all_reduce(packed, op=dist.ReduceOp.SUM, group=parallel_state.cp.group)
         global_sum_deltas = packed[:num_datums]
         global_active_counts = packed[num_datums:]
-        if veto_log_thresh is not None:
+        if check_seq:
             dist.all_reduce(global_max_abs_deltas, op=dist.ReduceOp.MAX, group=parallel_state.cp.group)
 
     effective_masks: list[torch.Tensor] = []
@@ -109,13 +123,16 @@ def _apply_mis_masks(
                 mis_seq_active[i] = 1.0
             if check_seq:
                 mean_delta = float(global_sum_deltas[i].item()) / total_count
-                seq_geo_ratio = math.exp(max(-_MIS_EXP_CLAMP, min(_MIS_EXP_CLAMP, mean_delta)))
-                if mis_seq_low is not None and seq_geo_ratio < float(mis_seq_low):
+                max_abs = float(global_max_abs_deltas[i].item())
+                if not (math.isfinite(mean_delta) and math.isfinite(max_abs)):
                     seq_masked = True
-                if mis_seq_high is not None and seq_geo_ratio > float(mis_seq_high):
-                    seq_masked = True
-                if veto_log_thresh is not None and float(global_max_abs_deltas[i].item()) > veto_log_thresh:
-                    seq_masked = True
+                else:
+                    if log_seq_low is not None and mean_delta < log_seq_low:
+                        seq_masked = True
+                    if mis_seq_high is not None and (log_seq_high is None or mean_delta > log_seq_high):
+                        seq_masked = True
+                    if veto_log_thresh is not None and max_abs > veto_log_thresh:
+                        seq_masked = True
             if seq_masked and is_cp_root:
                 mis_seq_masked[i] = 1.0
 
@@ -125,12 +142,11 @@ def _apply_mis_masks(
             eff_mask = torch.zeros_like(mask)
             mis_token_masked[i] = float(local_count)
         elif check_tok and local_count > 0:
-            tok_ratio = torch.exp(delta.clamp(-_MIS_EXP_CLAMP, _MIS_EXP_CLAMP))
-            in_bounds = torch.ones_like(active)
-            if mis_token_low is not None:
-                in_bounds = in_bounds & (tok_ratio >= float(mis_token_low))
+            in_bounds = torch.isfinite(delta)
+            if log_tok_low is not None:
+                in_bounds = in_bounds & (delta >= log_tok_low)
             if mis_token_high is not None:
-                in_bounds = in_bounds & (tok_ratio <= float(mis_token_high))
+                in_bounds = in_bounds & (delta <= log_tok_high) if log_tok_high is not None else torch.zeros_like(active)
             eff_mask = torch.where(active, mask * in_bounds.to(mask.dtype), mask)
             mis_token_masked[i] = float((active & ~in_bounds).sum().item())
         else:
@@ -157,6 +173,7 @@ def _target_logprobs(args: Namespace, batch: RolloutBatch, logits: torch.Tensor)
         response_lengths=batch["response_lengths"],
         with_entropy=False,
         max_seq_lens=batch.get("max_seq_lens", None),
+        lm_head=batch.get("lm_head"),
     )
     return outputs["log_probs"]
 
@@ -179,6 +196,7 @@ def _target_logprobs_and_entropy(
         with_entropy=True,
         entropy_requires_grad=False,
         max_seq_lens=batch.get("max_seq_lens", None),
+        lm_head=batch.get("lm_head"),
     )
     return outputs["log_probs"], outputs.get("entropy")
 
@@ -204,6 +222,7 @@ def _target_logprobs_entropy_and_stats(
         with_entropy=True,
         entropy_requires_grad=False,
         max_seq_lens=batch.get("max_seq_lens", None),
+        lm_head=batch.get("lm_head"),
         with_logit_stats=True,
     )
     return outputs["log_probs"], outputs.get("entropy"), outputs.get("logit_stats")
@@ -218,12 +237,12 @@ def _compute_logit_stability_stats(
     """Compute chunked, TP-aware per-datum (z_loss_sum, logit_tokens, logit_max_abs).
 
     Runs strictly under ``torch.no_grad()`` on detached logits without mutating them.
-    Skips cleanly for ``fused_lm_head``, empty logits, or synthetic non-3D test doubles.
+    Skips cleanly for ``fused``/``fused_lm_head``, empty logits, or synthetic non-3D test doubles.
     """
     log_probs_backend = getattr(
         args, "log_probs_backend", None
     )  # config-access-exempt: minimal unit-test Namespaces may omit log_probs_backend
-    if log_probs_backend == "fused_lm_head" or logits.numel() == 0 or logits.ndim != 3:
+    if log_probs_backend in ("fused", "fused_lm_head") or logits.numel() == 0 or logits.ndim != 3:
         return None
     if "unconcat_tokens" not in batch:
         return None
@@ -563,13 +582,16 @@ def importance_sampling_loss_function(
         local_masks,
         strict=True,
     ):
-        safe_delta = _safe_masked_delta(log_prob, sampling_log_prob, mask)
+        advantages = _as_tensor_like(advantage, log_prob)
+        # Zero out prompt / zero-advantage positions before exp() so huge deltas never produce inf * 0 = NaN.
+        active_mask = ((mask > 0) & (advantages != 0)).to(mask.dtype)
+        safe_delta = _safe_masked_delta(log_prob, sampling_log_prob, active_mask)
         if log_tis_low is not None or log_tis_high is not None:
             # Clamp in log-space before exp so extreme positive deltas never hit
             # d/dx clamp(exp(x), max=c) = 0 * inf = NaN in autograd backward.
             safe_delta = torch.clamp(safe_delta, min=log_tis_low, max=log_tis_high)
         ratio = torch.exp(safe_delta)
-        per_datum_losses.append(-(ratio * _as_tensor_like(advantage, log_prob) * mask).sum())
+        per_datum_losses.append(-(ratio * advantages * active_mask).sum())
     return _sum_loss_and_outputs(
         args, batch, logits, log_probs, per_datum_losses, entropies=entropies, mis_stats=mis_stats, logit_stats=logit_stats
     )
@@ -600,8 +622,9 @@ def ppo_loss_function(
         local_masks,
         strict=True,
     ):
-        safe_delta = _safe_masked_delta(log_prob, sampling_log_prob, mask)
         advantages = _as_tensor_like(advantage, log_prob)
+        active_mask = ((mask > 0) & (advantages != 0)).to(mask.dtype)
+        safe_delta = _safe_masked_delta(log_prob, sampling_log_prob, active_mask)
         # Algebraically identical to min(exp(d) * a, clamp(exp(d), c_lo, c_hi) * a)
         # while selecting and clamping in log-space BEFORE a single exp() so clipped
         # extreme deltas never compute 0 * inf = NaN in PyTorch autograd backward.
@@ -612,7 +635,7 @@ def ppo_loss_function(
         if log_clip_high is None:
             effective_ratio = torch.where(advantages >= 0, torch.full_like(effective_ratio, clip_high), effective_ratio)
         objective = effective_ratio * advantages
-        per_datum_losses.append(-(objective * mask).sum())
+        per_datum_losses.append(-(objective * active_mask).sum())
     return _sum_loss_and_outputs(
         args, batch, logits, log_probs, per_datum_losses, entropies=entropies, mis_stats=mis_stats, logit_stats=logit_stats
     )
@@ -627,6 +650,7 @@ def cispo_loss_function(
     config = batch.get("loss_fn_config") or {}
     clip_low = float(config.get("clip_low_threshold", CISPO_DEFAULTS["clip_low_threshold"]))
     clip_high = float(config.get("clip_high_threshold", CISPO_DEFAULTS["clip_high_threshold"]))
+    log_clip_low = math.log(clip_low) if clip_low > 0.0 else None
     max_log_cap = max(_MIS_EXP_CLAMP, math.log(max(clip_high, 1.0)) + 1.0)
     log_probs, entropies, logit_stats = _target_logprobs_entropy_and_stats(args, batch, logits)
     local_advantages = _local_response_values(args, batch, batch["advantages"])
@@ -642,10 +666,13 @@ def cispo_loss_function(
         local_masks,
         strict=True,
     ):
-        safe_delta = _safe_masked_delta(log_prob, sampling_log_prob, mask)
-        ratio = torch.exp(safe_delta.detach().clamp(-max_log_cap, max_log_cap))
+        advantages = _as_tensor_like(advantage, log_prob)
+        active_mask = ((mask > 0) & (advantages != 0)).to(mask.dtype)
+        safe_delta = _safe_masked_delta(log_prob, sampling_log_prob, active_mask)
+        # Only floor negative log ratios when clip_low > 0 so clip_low == 0 preserves true exp(-large) -> 0.
+        ratio = torch.exp(torch.clamp(safe_delta.detach(), min=log_clip_low, max=max_log_cap))
         coefficient = torch.clamp(ratio, clip_low, clip_high).detach()
-        per_datum_losses.append(-(coefficient * log_prob * _as_tensor_like(advantage, log_prob) * mask).sum())
+        per_datum_losses.append(-(coefficient * log_prob * advantages * active_mask).sum())
     return _sum_loss_and_outputs(
         args, batch, logits, log_probs, per_datum_losses, entropies=entropies, mis_stats=mis_stats, logit_stats=logit_stats
     )
@@ -664,7 +691,9 @@ def dro_loss_function(
     local_masks = _local_response_masks(args, batch, log_probs)
     mis_stats = None
     if _has_mis_config(config):
-        local_masks, mis_stats = _apply_mis_masks(args, batch, log_probs, local_advantages, local_masks, config)
+        local_masks, mis_stats = _apply_mis_masks(
+            args, batch, log_probs, local_advantages, local_masks, config, include_zero_adv=True
+        )
     per_datum_losses = []
     for log_prob, sampling_log_prob, advantage, mask in zip(
         log_probs,

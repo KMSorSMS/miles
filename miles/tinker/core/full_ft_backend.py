@@ -39,21 +39,32 @@ class FullFTGatewayBackend:
         self._engine_is_base: bool = True
         self._trainer_matches_engine: bool = True
         self._weights_dirty: bool = False
+        self._has_accumulated_grads: bool = False
         self._live_sampler_paths: set[str] = set()
+        self._on_drain_timeout: Callable[[], Awaitable[None]] | None = None
+
+    def set_drain_timeout_handler(self, handler: Callable[[], Awaitable[None]] | None) -> None:
+        self._on_drain_timeout = handler
+
+    def _drain_timeout_callback(
+        self, override: Callable[[], Awaitable[None]] | None = None
+    ) -> Callable[[], Awaitable[None]]:
+        return override or self._on_drain_timeout or self.abort_inflight_samples
 
     def client_config(self) -> dict:
-        # Instructs Tinker SDK create_training_client_from_state* to use single-step
-        # LoadWeightsRequest(session_id, model_seq_id, ...) and bypass its LoRA-only assert.
-        cfg = {"create_model_via_load_weights": True}
         if self.config.deterministic:
-            cfg["parallel_fwdbwd_chunks"] = False
-        return cfg
+            return {"parallel_fwdbwd_chunks": False}
+        return {}
 
     def capabilities_extra(self) -> dict:
         return {"training_mode": "full_ft"}
 
     def validate_create_model(self, payload: dict) -> ModelSpec:
         validate_full_ft_model_config(payload.get("lora_config"))
+        return ModelSpec(is_lora=False, lora_rank=None, lora_alpha=None)
+
+    def resolve_create_from_state_spec(self, tenant: str, payload: dict) -> ModelSpec:
+        del tenant, payload
         return ModelSpec(is_lora=False, lora_rank=None, lora_alpha=None)
 
     async def trainer_dead(self) -> bool:
@@ -66,7 +77,15 @@ class FullFTGatewayBackend:
         """Called by TinkerService under _trainer_lock before a colocated sampling reader enters."""
         if not self.needs_sampling_transition():
             return
-        async with self.sampler_gate.exclusive(drain_timeout_s=self.config.sampler_drain_timeout_s):
+        if self._has_accumulated_grads and self.runtime.offload_train:
+            raise UserInputError(
+                "cannot switch colocated GPUs to sampling while Full-FT has uncommitted gradients; "
+                "call optim_step() before sampling"
+            )
+        async with self.sampler_gate.exclusive(
+            drain_timeout_s=self.config.sampler_drain_timeout_s,
+            on_drain_timeout=self._drain_timeout_callback(),
+        ):
             await self.runtime.ensure_gpu_owner("sampling")
 
     async def abort_inflight_samples(self) -> None:
@@ -81,7 +100,7 @@ class FullFTGatewayBackend:
             return
         async with self.sampler_gate.exclusive(
             drain_timeout_s=self.config.sampler_drain_timeout_s,
-            on_drain_timeout=on_drain_timeout or self.abort_inflight_samples,
+            on_drain_timeout=self._drain_timeout_callback(on_drain_timeout),
         ):
             await self.runtime.ensure_gpu_owner("training")
 
@@ -93,12 +112,13 @@ class FullFTGatewayBackend:
             if isinstance(result, dict) and "error" in result:
                 return result
             self._weights_dirty = False
+            self._has_accumulated_grads = False
             self._trainer_matches_engine = False
             self._engine_is_base = False
             next_version = self.live_weight_version + 1
             async with self.sampler_gate.exclusive(
                 drain_timeout_s=self.config.sampler_drain_timeout_s,
-                on_drain_timeout=self.abort_inflight_samples,
+                on_drain_timeout=self._drain_timeout_callback(),
             ):
                 await self.runtime.sync_weights_to_sampler(weight_version=next_version)
                 self.live_weight_version = next_version
@@ -113,6 +133,7 @@ class FullFTGatewayBackend:
     async def release_model(self, record: ModelRecord) -> dict | None:
         del record
         self._weights_dirty = True
+        self._has_accumulated_grads = False
         self._trainer_matches_engine = False
         self._engine_is_base = False
         self._live_sampler_paths.clear()
@@ -124,7 +145,10 @@ class FullFTGatewayBackend:
         self, batch_id: int, slot_datums: list, loss_fn: str, loss_fn_config: dict
     ) -> list[dict] | dict:
         await self._ensure_training_owner()
-        return await self.runtime.forward_backward(batch_id, slot_datums, loss_fn, loss_fn_config)
+        outputs = await self.runtime.forward_backward(batch_id, slot_datums, loss_fn, loss_fn_config)
+        if not (isinstance(outputs, dict) and "error" in outputs):
+            self._has_accumulated_grads = True
+        return outputs
 
     async def forward_only(
         self, batch_id: int, slot_datums: list, loss_fn: str, loss_fn_config: dict
@@ -135,6 +159,7 @@ class FullFTGatewayBackend:
     async def optim_step(self, adam_params_by_slot: dict[int, dict]) -> dict[int, dict]:
         await self._ensure_training_owner()
         outcomes = await self.runtime.optim_step(adam_params_by_slot)
+        self._has_accumulated_grads = False
         if any("error" not in outcome and not outcome.get("skipped_nonfinite") for outcome in outcomes.values()):
             self._weights_dirty = True
             self._trainer_matches_engine = False
@@ -231,6 +256,7 @@ class FullFTGatewayBackend:
         if isinstance(result, dict) and "error" in result:
             return result
         self._weights_dirty = True
+        self._has_accumulated_grads = False
         self._trainer_matches_engine = False
         if isinstance(manifest.get("optim_step"), int):
             record.optim_step = manifest["optim_step"]
@@ -257,10 +283,15 @@ class FullFTGatewayBackend:
         tinker_path = f"tinker://{record.model_id}/sampler_weights/{version}"
 
         if not self._trainer_matches_engine:
+            if self.runtime.colocate and self._has_accumulated_grads and self.runtime.offload_train:
+                raise UserInputError(
+                    "cannot publish colocated Full-FT sampler weights while gradients are uncommitted; "
+                    "call optim_step() before save_weights_for_sampler()"
+                )
             next_version = self.live_weight_version + 1
             async with self.sampler_gate.exclusive(
                 drain_timeout_s=self.config.sampler_drain_timeout_s,
-                on_drain_timeout=on_drain_timeout,
+                on_drain_timeout=self._drain_timeout_callback(on_drain_timeout),
             ):
                 await self.runtime.sync_weights_to_sampler(weight_version=next_version)
                 self.live_weight_version = next_version
@@ -268,9 +299,14 @@ class FullFTGatewayBackend:
                 self._trainer_matches_engine = True
                 self._live_sampler_paths.clear()
         elif self.needs_sampling_transition():
+            if self._has_accumulated_grads and self.runtime.offload_train:
+                raise UserInputError(
+                    "cannot switch colocated GPUs to sampling while Full-FT has uncommitted gradients; "
+                    "call optim_step() before save_weights_for_sampler()"
+                )
             async with self.sampler_gate.exclusive(
                 drain_timeout_s=self.config.sampler_drain_timeout_s,
-                on_drain_timeout=on_drain_timeout,
+                on_drain_timeout=self._drain_timeout_callback(on_drain_timeout),
             ):
                 await self.runtime.ensure_gpu_owner("sampling")
 
@@ -375,8 +411,11 @@ class FullFTGatewayBackend:
         if resolved is None:
             raise UserInputError(f"unknown checkpoint {tinker_path!r}")
         manifest = _manifest_meta(resolved["manifest"])
+        base_model = manifest.get("base_model")
+        if not isinstance(base_model, str) or not base_model:
+            raise UserInputError(f"checkpoint {tinker_path!r} has missing or invalid base_model metadata")
         return {
-            "base_model": manifest["base_model"],
+            "base_model": base_model,
             "is_lora": False,
             "lora_rank": None,
             "train_attn": None,
@@ -425,6 +464,9 @@ class FullFTGatewayBackend:
                     f"by full-FT weight update (engine now serves version {self.live_weight_version}); "
                     "create a new sampling client"
                 )
+            if model_path is not None and model_path != sampling_session.model_path:
+                self.validate_sampling_session_creation(tenant, model_path)
+                return
             if sampling_session.model_path is None:
                 if not self._engine_is_base:
                     raise UserInputError(
@@ -442,11 +484,22 @@ class FullFTGatewayBackend:
         del target
         return await self.runtime.sample(payload, None, None)
 
+    async def engine_keys(self) -> frozenset[str]:
+        raise NotImplementedError("inflight adapters are not supported in full_ft mode")
+
+    async def publish_adapter(self, lora_name: str, lora_path: str) -> dict:
+        del lora_name, lora_path
+        raise NotImplementedError("inflight adapters are not supported in full_ft mode")
+
     def resolve_checkpoint_files(self, root: str, name: str, tenant: str | None) -> dict | None:
         return self.runtime.resolve_checkpoint_files(root, name, tenant)
 
-    def delete_checkpoint(self, root: str, name: str, tenant: str | None) -> None:
+    def delete_checkpoint(
+        self, root: str, name: str, tenant: str | None, *, tinker_path: str | None = None
+    ) -> None:
         self.runtime.delete_checkpoint(root, name, tenant)
+        if tinker_path is not None:
+            self._live_sampler_paths.discard(tinker_path)
 
     def delete_retired(self, root: str) -> None:
         self.runtime.delete_retired(root)

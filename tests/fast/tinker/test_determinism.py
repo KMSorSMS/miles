@@ -293,7 +293,7 @@ class TestWorkerDeterministicEnvPropagation:
         args = make_args()
         args.sglang = SimpleNamespace(common_value=lambda key: True if key == "enable_deterministic_inference" else None)
 
-        env = compute_inference_engine_env_vars(args, tp_size=2, pp_size=1, health_check_timeout_seconds=60)
+        env = compute_inference_engine_env_vars(args, pp_size=1, health_check_timeout_seconds=60)
         assert env["SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_FALLBACK_VARIANT"] == "false"
         assert env["SGLANG_ENABLE_JIT_DEEPGEMM"] == "false"
         assert env["SGLANG_FLASHINFER_PREFILL_SPLIT_TILE_SIZE"] == "8192"

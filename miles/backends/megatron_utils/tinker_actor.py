@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
+import secrets
 import shutil
 from contextlib import ExitStack
 from pathlib import Path
-from uuid import uuid4
 
 import torch
 import torch.distributed as dist
@@ -42,12 +43,96 @@ def _dir_size_bytes(path: Path) -> int:
     return sum(entry.stat().st_size for entry in path.rglob("*") if entry.is_file())
 
 
-def _broadcast_staging_dir(root: str) -> Path:
+def _broadcast_staging_dir(root: str, name: str) -> Path:
     group = get_gloo_group()
-    payload = [str(Path(root) / f".tmp-{uuid4().hex}") if dist.get_rank() == 0 else None]
+    # Matches miles.backends.training_utils.checkpoint.adapter.commit._INTERNAL_ENTRY
+    # so take_checkpoint_root() sweeps abandoned staging dirs after a crash.
+    payload = [str(Path(root) / f".{name}.{secrets.token_hex(8)}") if dist.get_rank() == 0 else None]
     dist.broadcast_object_list(payload, src=0, group=group)
     assert payload[0] is not None
     return Path(payload[0])
+
+
+def _broadcast_rank0_op(fn, group):
+    """Run ``fn`` on rank 0 and broadcast ``(result, error_message)`` to all ranks."""
+    payload: list = [None, None]
+    if dist.get_rank() == 0:
+        try:
+            payload[0] = fn()
+        except Exception as exc:
+            payload[1] = f"rank 0: {type(exc).__name__}: {exc}"
+    dist.broadcast_object_list(payload, src=0, group=group)
+    return payload[0], payload[1]
+
+
+def _merge_unexported_base_shards(staging_dir: Path, hf_checkpoint: str | None) -> None:
+    """Carry over unmodified base HF tensors absent from Megatron export (e.g. frozen PLE/vision shards).
+
+    Pure-frozen shards are hardlinked zero-copy (falling back to copy across filesystems);
+    mixed shards have only their missing tensors extracted into dedicated extra shards so
+    exported checkpoints remain 100% self-contained and loadable by Transformers / SGLang.
+    """
+    if not hf_checkpoint:
+        return
+    src_dir = Path(hf_checkpoint)
+    src_index_path = src_dir / "model.safetensors.index.json"
+    dst_index_path = staging_dir / "model.safetensors.index.json"
+    if not src_index_path.is_file() or not dst_index_path.is_file():
+        return
+
+    src_index = json.loads(src_index_path.read_text(encoding="utf-8"))
+    dst_index = json.loads(dst_index_path.read_text(encoding="utf-8"))
+    src_weight_map = src_index.get("weight_map")
+    dst_weight_map = dst_index.get("weight_map")
+    if not isinstance(src_weight_map, dict) or not isinstance(dst_weight_map, dict):
+        return
+
+    all_by_shard: dict[str, list[str]] = {}
+    missing_by_shard: dict[str, list[str]] = {}
+    for weight_name, shard_name in src_weight_map.items():
+        all_by_shard.setdefault(shard_name, []).append(weight_name)
+        if weight_name not in dst_weight_map:
+            missing_by_shard.setdefault(shard_name, []).append(weight_name)
+
+    if not missing_by_shard:
+        return
+
+    added_bytes = 0
+    extra_shard_idx = 0
+    for src_shard, missing_keys in sorted(missing_by_shard.items()):
+        src_file = src_dir / src_shard
+        if not src_file.is_file():
+            raise FileNotFoundError(f"base HF shard {src_file} missing while merging unexported weights")
+        if len(missing_keys) == len(all_by_shard[src_shard]):
+            dst_shard = src_shard if not (staging_dir / src_shard).exists() else f"base-{src_shard}"
+            dst_file = staging_dir / dst_shard
+            try:
+                os.link(src_file, dst_file)
+            except OSError:
+                shutil.copy2(src_file, dst_file)
+            for key in missing_keys:
+                dst_weight_map[key] = dst_shard
+            added_bytes += src_file.stat().st_size
+        else:
+            import safetensors
+            import safetensors.torch
+
+            extra_shard_idx += 1
+            dst_shard = f"model-base-extra-{extra_shard_idx:05d}.safetensors"
+            extra_tensors: dict[str, torch.Tensor] = {}
+            with safetensors.safe_open(src_file, framework="pt", device="cpu") as reader:
+                for key in missing_keys:
+                    tensor = reader.get_tensor(key)
+                    extra_tensors[key] = tensor
+                    added_bytes += tensor.numel() * tensor.element_size()
+            safetensors.torch.save_file(extra_tensors, staging_dir / dst_shard)
+            del extra_tensors
+            for key in missing_keys:
+                dst_weight_map[key] = dst_shard
+
+    metadata = dst_index.setdefault("metadata", {})
+    metadata["total_size"] = int(metadata.get("total_size", 0)) + added_bytes
+    dst_index_path.write_text(json.dumps(dst_index, indent=2), encoding="utf-8")
 
 
 def _validate_tinker_state_dir(path: str, expected_metadata: dict | None) -> tuple[str | None, dict | None]:
@@ -136,11 +221,40 @@ class TinkerFullFTTrainRayActor(MegatronTrainRayActor):
     def _init_training_state(self) -> None:
         self._has_accumulated_grads = False
         self._save_step_counter = 0
+        self._needs_actor_restore = False
         self._init_weight_updater_and_publisher(
             update_weights=not self.args.debug_train_only,
             publish_snapshots=True,
         )
         _zero_grads(self.model, self.optimizer, disable_optimizer=self.optimizer is None)
+
+    @with_logs
+    def sleep(self) -> None:
+        super().sleep()
+        if self.args.rematerialize_param_from_master_weight:
+            self._needs_actor_restore = True
+
+    @with_logs
+    def wake_up(self) -> None:
+        was_asleep = self._asleep
+        super().wake_up()
+        if (was_asleep or self._needs_actor_restore) and self.args.rematerialize_param_from_master_weight:
+            self._switch_model("actor")
+            self._needs_actor_restore = False
+
+    @with_logs
+    def update_weights(self, *args, **kwargs):
+        output = super().update_weights(*args, **kwargs)
+        if self.args.rematerialize_param_from_master_weight:
+            self._needs_actor_restore = True
+        return output
+
+    def _ensure_awake(self) -> None:
+        if self.args.offload_train and self._asleep:
+            self.wake_up()
+        elif self._needs_actor_restore and self.args.rematerialize_param_from_master_weight:
+            self._switch_model("actor")
+            self._needs_actor_restore = False
 
     def _sync_actor_weights_backup(self) -> None:
         if self._enable_weight_backup:
@@ -151,6 +265,7 @@ class TinkerFullFTTrainRayActor(MegatronTrainRayActor):
     @with_logs
     def forward_backward(self, batch_id: int, rollout_data_ref: StoreObjectRef) -> dict:
         self._heartbeat.bump()
+        self._ensure_awake()
         with ExitStack() as stack:
             rollout_data, store_get_result = get_rollout_data(
                 args=self.args,
@@ -178,6 +293,7 @@ class TinkerFullFTTrainRayActor(MegatronTrainRayActor):
     def forward_only(self, batch_id: int, rollout_data_ref: StoreObjectRef) -> dict:
         """Same loss pass as forward_backward without backward or mutating accumulated grads."""
         self._heartbeat.bump()
+        self._ensure_awake()
         with ExitStack() as stack:
             rollout_data, store_get_result = get_rollout_data(
                 args=self.args,
@@ -203,6 +319,7 @@ class TinkerFullFTTrainRayActor(MegatronTrainRayActor):
     @with_logs
     def optim_step(self, adam_params_by_slot: dict[int, dict]) -> dict[int, dict]:
         self._heartbeat.bump()
+        self._ensure_awake()
         assert len(adam_params_by_slot) == 1, f"Full-FT expects a single slot, got {sorted(adam_params_by_slot)}"
         ((slot, adam_params),) = adam_params_by_slot.items()
         assert self.optimizer is not None, "Full-FT requires a Megatron optimizer"
@@ -224,18 +341,22 @@ class TinkerFullFTTrainRayActor(MegatronTrainRayActor):
     def save_tinker_state(self, root: str, name: str, tenant_digest: str, metadata: dict) -> dict | None:
         """Collectively save Megatron torch_dist weights + optimizer state into a staging dir under ``root``."""
         self._heartbeat.bump()
+        self._ensure_awake()
         self._finalize_pending_async_save()
 
         group = get_gloo_group()
-        staging_dir = _broadcast_staging_dir(root)
+        staging_dir = _broadcast_staging_dir(root, name)
         torch_dist_dir = staging_dir / "torch_dist"
-        if dist.get_rank() == 0:
+
+        def _prepare_dirs() -> None:
             Path(root).mkdir(parents=True, exist_ok=True)
             torch_dist_dir.mkdir(parents=True, exist_ok=True)
-        dist.barrier(group=group)
 
-        if self.optimizer is not None:
-            ensure_hdo_state_initialized_on_cpu(self.optimizer)
+        _, prep_err = _broadcast_rank0_op(_prepare_dirs, group)
+        if prep_err is not None:
+            if dist.get_rank() == 0:
+                shutil.rmtree(staging_dir, ignore_errors=True)
+            return {"error": f"save_tinker_state failed to create staging directory ({prep_err})", "error_category": "server"}
 
         save_iteration = max(self._save_step_counter, 1)
         overrides = {
@@ -244,8 +365,11 @@ class TinkerFullFTTrainRayActor(MegatronTrainRayActor):
             "no_save_rng": True,
             "async_save": False,
         }
-        local_exc: BaseException | None = None
+        local_exc: Exception | None = None
+        initialized_hdos: list[object] = []
         try:
+            if self.optimizer is not None:
+                initialized_hdos = ensure_hdo_state_initialized_on_cpu(self.optimizer)
             with self.args.backend.mutable(), inplace_modify_args(self.args.backend, overrides):
                 save(
                     self.args,
@@ -256,8 +380,12 @@ class TinkerFullFTTrainRayActor(MegatronTrainRayActor):
                     adapter_slots=None,
                     schedule_first_rollout=None,
                 )
-        except BaseException as exc:
+        except Exception as exc:
             local_exc = exc
+        finally:
+            # Release temporary zeroed step-0 HDO moments so host RAM is not retained unnecessarily.
+            for hdo in initialized_hdos:
+                hdo.state.clear()
 
         gathered_errs: list[str | None] = [None] * dist.get_world_size(group=group)
         dist.all_gather_object(
@@ -268,14 +396,12 @@ class TinkerFullFTTrainRayActor(MegatronTrainRayActor):
         if any(err is not None for err in gathered_errs):
             if dist.get_rank() == 0:
                 shutil.rmtree(staging_dir, ignore_errors=True)
-            if local_exc is not None:
-                raise local_exc
             first_err = next(err for err in gathered_errs if err is not None)
-            raise RuntimeError(f"save_tinker_state failed on peer rank ({first_err})")
+            return {"error": f"save_tinker_state failed ({first_err})", "error_category": "server"}
 
         dist.barrier(group=group)
-        result = None
-        if dist.get_rank() == 0:
+
+        def _finalize_manifest() -> dict:
             manifest = {
                 "format": TINKER_FULL_FT_TORCH_DIST_FORMAT,
                 "version": TINKER_FULL_FT_MANIFEST_VERSION,
@@ -285,29 +411,35 @@ class TinkerFullFTTrainRayActor(MegatronTrainRayActor):
                 "metadata": dict(metadata),
             }
             (staging_dir / "manifest.json").write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
-            result = {
+            return {
                 "staging_dir": str(staging_dir),
                 "size_bytes": _dir_size_bytes(staging_dir),
                 "manifest": manifest,
             }
-        dist.barrier(group=group)
-        return result
+
+        result, finalize_err = _broadcast_rank0_op(_finalize_manifest, group)
+        if finalize_err is not None:
+            if dist.get_rank() == 0:
+                shutil.rmtree(staging_dir, ignore_errors=True)
+            return {"error": f"save_tinker_state failed finalizing manifest ({finalize_err})", "error_category": "server"}
+        return result if dist.get_rank() == 0 else None
 
     @with_logs
     def export_tinker_hf(self, root: str, name: str, tenant_digest: str, metadata: dict) -> dict | None:
         """Collectively export current weights in HF format into a staging dir under ``root``."""
         self._heartbeat.bump()
+        self._ensure_awake()
         assert self.snapshot_publisher is not None, "HF export requires a snapshot publisher"
 
         group = get_gloo_group()
-        staging_dir = _broadcast_staging_dir(root)
-        if dist.get_rank() == 0:
-            Path(root).mkdir(parents=True, exist_ok=True)
-        dist.barrier(group=group)
+        staging_dir = _broadcast_staging_dir(root, name)
+        _, prep_err = _broadcast_rank0_op(lambda: Path(root).mkdir(parents=True, exist_ok=True), group)
+        if prep_err is not None:
+            return {"error": f"export_tinker_hf failed to create root directory ({prep_err})", "error_category": "server"}
 
         # save_hf_model calls write_checkpoint_dir which wipes and recreates staging_dir,
-        # so manifest.json must be written strictly after save_hf_model completes.
-        local_exc: BaseException | None = None
+        # so base shard merge and manifest.json must run strictly after save_hf_model completes.
+        local_exc: Exception | None = None
         try:
             save_hf_model(
                 self.args,
@@ -318,7 +450,7 @@ class TinkerFullFTTrainRayActor(MegatronTrainRayActor):
                 path=staging_dir,
                 raise_on_error=True,
             )
-        except BaseException as exc:
+        except Exception as exc:
             local_exc = exc
 
         gathered_errs: list[str | None] = [None] * dist.get_world_size(group=group)
@@ -330,14 +462,13 @@ class TinkerFullFTTrainRayActor(MegatronTrainRayActor):
         if any(err is not None for err in gathered_errs):
             if dist.get_rank() == 0:
                 shutil.rmtree(staging_dir, ignore_errors=True)
-            if local_exc is not None:
-                raise local_exc
             first_err = next(err for err in gathered_errs if err is not None)
-            raise RuntimeError(f"export_tinker_hf failed on peer rank ({first_err})")
+            return {"error": f"export_tinker_hf failed ({first_err})", "error_category": "server"}
 
         dist.barrier(group=group)
-        result = None
-        if dist.get_rank() == 0:
+
+        def _finalize_hf() -> dict:
+            _merge_unexported_base_shards(staging_dir, self.args.hf_checkpoint)
             manifest = {
                 "format": TINKER_FULL_FT_HF_FORMAT,
                 "version": TINKER_FULL_FT_MANIFEST_VERSION,
@@ -347,13 +478,18 @@ class TinkerFullFTTrainRayActor(MegatronTrainRayActor):
                 "metadata": dict(metadata),
             }
             (staging_dir / "manifest.json").write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
-            result = {
+            return {
                 "staging_dir": str(staging_dir),
                 "size_bytes": _dir_size_bytes(staging_dir),
                 "manifest": manifest,
             }
-        dist.barrier(group=group)
-        return result
+
+        result, finalize_err = _broadcast_rank0_op(_finalize_hf, group)
+        if finalize_err is not None:
+            if dist.get_rank() == 0:
+                shutil.rmtree(staging_dir, ignore_errors=True)
+            return {"error": f"export_tinker_hf failed finalizing export ({finalize_err})", "error_category": "server"}
+        return result if dist.get_rank() == 0 else None
 
     @with_logs
     def load_tinker_state(self, path: str, load_optimizer: bool, expected_metadata: dict) -> dict | None:
@@ -364,6 +500,7 @@ class TinkerFullFTTrainRayActor(MegatronTrainRayActor):
         validated manifest dict on rank 0 and ``None`` on other ranks.
         """
         self._heartbeat.bump()
+        self._ensure_awake()
         group = get_gloo_group()
 
         validation = [None, None]
@@ -375,16 +512,8 @@ class TinkerFullFTTrainRayActor(MegatronTrainRayActor):
             return {"error": error_msg, "error_category": "user"}
         assert manifest is not None
 
-        if self.optimizer is not None:
-            if not load_optimizer:
-                reset_optimizer_state(
-                    self.optimizer,
-                    stream_optimizer_state_to_disk=self.args.stream_optimizer_state_to_disk,
-                    chunked_optimizer_state_offload=self.args.backend.chunked_optimizer_state_offload,
-                )
-                reset_diagnostic_step(self.optimizer)
-            else:
-                ensure_hdo_state_initialized_on_cpu(self.optimizer)
+        if self.optimizer is not None and load_optimizer:
+            ensure_hdo_state_initialized_on_cpu(self.optimizer)
 
         torch_dist_dir = str(Path(path) / "torch_dist")
         ckpt_load_config = MegatronCkptLoadConfig(
@@ -406,6 +535,16 @@ class TinkerFullFTTrainRayActor(MegatronTrainRayActor):
                 args=self.args,
             )
 
+        # Reset optimizer moments AFTER load_checkpoint so precision-aware GPU FusedAdam
+        # re-initializes master_param from the newly loaded weights rather than stale weights.
+        if self.optimizer is not None and not load_optimizer:
+            reset_optimizer_state(
+                self.optimizer,
+                stream_optimizer_state_to_disk=self.args.stream_optimizer_state_to_disk,
+                chunked_optimizer_state_offload=self.args.backend.chunked_optimizer_state_offload,
+            )
+            reset_diagnostic_step(self.optimizer)
+
         _zero_grads(self.model, self.optimizer, disable_optimizer=self.optimizer is None)
         self._has_accumulated_grads = False
         self._save_step_counter = int(manifest.get("step", 0))
@@ -421,15 +560,8 @@ class TinkerFullFTTrainRayActor(MegatronTrainRayActor):
     def reset_to_base(self) -> None:
         """Reload initial base weights and clear optimizer moments + accumulated grads."""
         self._heartbeat.bump()
+        self._ensure_awake()
         assert self._base_ckpt_load_config is not None, "base checkpoint load config was not captured during init"
-
-        if self.optimizer is not None:
-            reset_optimizer_state(
-                self.optimizer,
-                stream_optimizer_state_to_disk=self.args.stream_optimizer_state_to_disk,
-                chunked_optimizer_state_offload=self.args.backend.chunked_optimizer_state_offload,
-            )
-            reset_diagnostic_step(self.optimizer)
 
         base_cfg = MegatronCkptLoadConfig(
             load=self._base_ckpt_load_config.load,
@@ -449,6 +581,16 @@ class TinkerFullFTTrainRayActor(MegatronTrainRayActor):
                 skip_load_to_model_and_opt=False,
                 args=self.args,
             )
+
+        # Reset optimizer moments AFTER reloading base weights so precision-aware GPU FusedAdam
+        # re-initializes master_param from the reloaded base weights.
+        if self.optimizer is not None:
+            reset_optimizer_state(
+                self.optimizer,
+                stream_optimizer_state_to_disk=self.args.stream_optimizer_state_to_disk,
+                chunked_optimizer_state_offload=self.args.backend.chunked_optimizer_state_offload,
+            )
+            reset_diagnostic_step(self.optimizer)
 
         _zero_grads(self.model, self.optimizer, disable_optimizer=self.optimizer is None)
         self._has_accumulated_grads = False

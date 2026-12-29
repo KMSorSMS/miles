@@ -34,8 +34,9 @@ ADAM = {
 class FakeFullFTRuntime:
     """Deterministic in-memory fake for MilesFullFTRuntime with real atomic checkpoint dirs."""
 
-    def __init__(self, *, colocate: bool = False) -> None:
+    def __init__(self, *, colocate: bool = False, offload_train: bool | None = None) -> None:
         self.colocate = colocate
+        self.offload_train = colocate if offload_train is None else offload_train
         self.gpu_owner = "sampling"
         self.calls: list[tuple[str, dict]] = []
         self.dead = False
@@ -700,3 +701,134 @@ class TestFullFTResetToBaseSync:
         assert "inflight" in fut.error
         assert backend.live_weight_version == 0
         assert runtime.named("sync_weights_to_sampler") == []
+
+    async def test_adversarial_p0_p1_gateway_invariants(self, tmp_path: Path) -> None:
+        # 1. Explicit model_path override alongside sampling_session_id must be validated/rejected
+        service, backend, runtime = _make_full_ft_service(tmp_path)
+        run_task = asyncio.create_task(service.run())
+        try:
+            s1 = service.create_session("t1")
+            req, m1 = service.create_model("t1", {"base_model": "Qwen/Qwen3.8-27B", "session_id": s1, "model_seq_id": 0})
+            assert (await _wait(service, "t1", req)).state == DONE
+            sess = service.create_sampling_session("t1", {"session_id": s1, "sampling_session_seq_id": 0, "model_path": None})
+            with pytest.raises(UserInputError, match="unknown checkpoint"):
+                service.submit_sample(
+                    "t1",
+                    _sample_payload(
+                        sampling_session_id=sess,
+                        seq_id=0,
+                        model_path=f"tinker://{m1}/sampler_weights/never-published",
+                    ),
+                )
+
+            # 2. Deleting the live sampler checkpoint evicts it from _live_sampler_paths
+            pub_req = service.submit(
+                "t1",
+                "save_weights_for_sampler",
+                {"model_id": m1, "seq_id": 1, "sampler_path": "s1", "ttl_seconds": None},
+            )
+            pub_fut = await _wait(service, "t1", pub_req)
+            assert pub_fut.state == DONE
+            live_path = pub_fut.result["path"]
+            assert live_path in backend._live_sampler_paths
+            await service.delete_checkpoint("t1", m1, "sampler_weights/s1")
+            assert live_path not in backend._live_sampler_paths
+            with pytest.raises(UserInputError, match="unknown checkpoint"):
+                service.submit_sample("t1", _sample_payload(model_path=live_path))
+
+            # 3. Draining rejects new creates and samples cleanly
+            service.request_drain()
+            with pytest.raises(UserInputError, match="draining"):
+                service.create_model("t1", {"base_model": "Qwen/Qwen3.8-27B", "session_id": s1, "model_seq_id": 9})
+            with pytest.raises(UserInputError, match="draining"):
+                service.submit_sample("t1", _sample_payload(sampling_session_id=sess, seq_id=1))
+        finally:
+            run_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await run_task
+
+    async def test_colocate_offload_train_rejects_sampling_with_uncommitted_grads(self, colocate_env) -> None:
+        service, _, _ = colocate_env
+        s1 = service.create_session("t1")
+        req, m1 = service.create_model("t1", {"base_model": "Qwen/Qwen3.8-27B", "session_id": s1, "model_seq_id": 0})
+        assert (await _wait(service, "t1", req)).state == DONE
+
+        # Accumulate grads without calling optim_step
+        fb_req = service.submit("t1", "forward_backward", _fb_payload(m1, seq_id=1))
+        assert (await _wait(service, "t1", fb_req)).state == DONE
+
+        # Publishing sampler weights while grads are uncommitted must fail cleanly instead of dropping grads
+        pub_req = service.submit(
+            "t1",
+            "save_weights_for_sampler",
+            {"model_id": m1, "seq_id": 2, "sampler_path": "dirty", "ttl_seconds": None},
+        )
+        pub_fut = await _wait(service, "t1", pub_req)
+        assert pub_fut.state == FAILED and pub_fut.error_category == "user"
+        assert "uncommitted gradients" in pub_fut.error
+
+        # Once optim_step commits grads, save_weights_for_sampler succeeds
+        opt_req = service.submit("t1", "optim_step", {"model_id": m1, "seq_id": 3, "adam_params": dict(ADAM)})
+        assert (await _wait(service, "t1", opt_req)).state == DONE
+        pub_req2 = service.submit(
+            "t1",
+            "save_weights_for_sampler",
+            {"model_id": m1, "seq_id": 4, "sampler_path": "clean", "ttl_seconds": None},
+        )
+        assert (await _wait(service, "t1", pub_req2)).state == DONE
+
+    async def test_create_model_init_blocks_premature_commands_and_cancel_fails_synchronously(self, tmp_path: Path) -> None:
+        service, backend, runtime = _make_full_ft_service(tmp_path)
+        init_started = asyncio.Event()
+        release_init = asyncio.Event()
+        orig_init = backend.init_model
+
+        async def _slow_init(record):
+            init_started.set()
+            await release_init.wait()
+            await orig_init(record)
+
+        backend.init_model = _slow_init
+        run_task = asyncio.create_task(service.run())
+        try:
+            s1 = service.create_session("t1")
+            create_req, m1 = service.create_model("t1", {"base_model": "Qwen/Qwen3.8-27B", "session_id": s1, "model_seq_id": 0})
+            await asyncio.wait_for(init_started.wait(), timeout=2.0)
+
+            # Submit optim_step while init_model is still running; scheduler must NOT execute it early
+            opt_req = service.submit("t1", "optim_step", {"model_id": m1, "seq_id": 1, "adam_params": dict(ADAM)})
+            await asyncio.sleep(0.02)
+            assert runtime.named("optim_step") == []
+            assert service.retrieve_future("t1", opt_req).state != DONE
+
+            release_init.set()
+            assert (await _wait(service, "t1", create_req)).state == DONE
+            assert (await _wait(service, "t1", opt_req)).state == DONE
+
+            # Pre-start cancel() must settle the future synchronously
+            runtime.sample_gate = asyncio.Event()
+            sess = service.create_sampling_session("t1", {"session_id": s1, "sampling_session_seq_id": 0, "model_path": None})
+            sample_req, _ = service.submit_sample("t1", _sample_payload(sampling_session_id=sess, seq_id=0))
+            service.cancel("t1", sample_req)
+            fut = service.retrieve_future("t1", sample_req)
+            assert fut.state == FAILED and fut.settled.is_set()
+        finally:
+            if runtime.sample_gate is not None:
+                runtime.sample_gate.set()
+            run_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await run_task
+
+    async def test_sampler_gate_bounds_post_abort_wait(self) -> None:
+        gate = SamplerGate()
+        aborted = False
+
+        async def _on_timeout() -> None:
+            nonlocal aborted
+            aborted = True
+
+        async with gate.reader():
+            with pytest.raises(TimeoutError, match="did not finish after abort"):
+                async with gate.exclusive(drain_timeout_s=0.05, on_drain_timeout=_on_timeout):
+                    pass
+        assert aborted is True
