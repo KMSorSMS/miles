@@ -175,6 +175,7 @@ class MilesFullFTRuntime(_BaseMilesRuntime):
         self.colocate_memory_peak_device = colocate_memory_peak_device
         self.pause_generation_mode = pause_generation_mode
         self.gpu_owner: Literal["sampling", "training"] = "sampling"
+        self._last_weight_version: int = 0
 
     async def _offload_trainer(self) -> None:
         if self.offload_train:
@@ -182,10 +183,10 @@ class MilesFullFTRuntime(_BaseMilesRuntime):
         else:
             await self.trainer.clear_memory()
 
-    async def _resume_inference_health_monitoring(self) -> None:
+    async def _resume_inference_health_monitoring(self, *, rollout_id: int) -> None:
         prepare = getattr(self.inference_controller, "prepare_rollout", None)
         if callable(prepare):
-            await prepare()
+            await prepare(rollout_id=rollout_id)
 
     async def _broadcast_weights(self, *, rollout_id: int) -> None:
         info = await self.inference_controller.start_update_weights()
@@ -211,9 +212,10 @@ class MilesFullFTRuntime(_BaseMilesRuntime):
     async def initial_weight_sync(self) -> None:
         """Startup NCCL broadcast so SGLang cells exit StatePendingWeights and register with router."""
         await self._broadcast_weights(rollout_id=0)
+        self._last_weight_version = 0
         if self.offload_rollout:
             await self.inference_controller.onload_kv()
-        await self._resume_inference_health_monitoring()
+        await self._resume_inference_health_monitoring(rollout_id=0)
         self.gpu_owner = "sampling"
 
     async def ensure_gpu_owner(self, target: Literal["sampling", "training"]) -> None:
@@ -241,7 +243,7 @@ class MilesFullFTRuntime(_BaseMilesRuntime):
         if self.offload_rollout:
             await self.inference_controller.onload_weights()
             await self.inference_controller.onload_kv()
-        await self._resume_inference_health_monitoring()
+        await self._resume_inference_health_monitoring(rollout_id=self._last_weight_version)
         self.gpu_owner = "sampling"
 
     async def sync_weights_to_sampler(self, *, weight_version: int) -> None:
@@ -264,15 +266,17 @@ class MilesFullFTRuntime(_BaseMilesRuntime):
             else:
                 await self.inference_controller.flush_cache()
             await self._broadcast_weights(rollout_id=weight_version)
+            self._last_weight_version = weight_version
             if self.offload_rollout:
                 await self.inference_controller.onload_kv()
-            await self._resume_inference_health_monitoring()
+            await self._resume_inference_health_monitoring(rollout_id=weight_version)
             self.gpu_owner = "sampling"
             return
 
         # Disaggregated GPUs: WeightUpdater owns pause_generation -> flush_cache -> broadcast -> continue_generation.
         await self._broadcast_weights(rollout_id=weight_version)
-        await self._resume_inference_health_monitoring()
+        self._last_weight_version = weight_version
+        await self._resume_inference_health_monitoring(rollout_id=weight_version)
         self.gpu_owner = "sampling"
 
     async def abort_inflight_samples(self) -> None:

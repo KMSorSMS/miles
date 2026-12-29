@@ -106,6 +106,9 @@ class _FakeInferenceController:
     async def abort_all(self):
         self.log.append(("ic.abort_all", {}))
 
+    async def prepare_rollout(self, rollout_id: int, model_id: str | None = None):
+        self.log.append(("ic.prepare_rollout", {"rollout_id": rollout_id, "model_id": model_id}))
+
 
 class TestMilesFullFTRuntime:
     async def test_forward_backward_omits_adapter_slots_and_pads_dp(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -139,15 +142,27 @@ class TestMilesFullFTRuntime:
 
         await rt.initial_weight_sync()
         names = [name for name, _ in trainer.calls]
-        assert names == ["ic.start_update_weights", "trainer.update_weights", "ic.end_update_weights"]
-        assert trainer.calls[-1][1]["weight_version"] == "0"
+        assert names == [
+            "ic.start_update_weights",
+            "trainer.update_weights",
+            "ic.end_update_weights",
+            "ic.prepare_rollout",
+        ]
+        assert trainer.calls[-2][1]["weight_version"] == "0"
+        assert trainer.calls[-1][1]["rollout_id"] == 0
         assert rt.gpu_owner == "sampling"
 
         trainer.calls.clear()
         await rt.sync_weights_to_sampler(weight_version=1)
         names = [name for name, _ in trainer.calls]
-        assert names == ["ic.start_update_weights", "trainer.update_weights", "ic.end_update_weights"]
-        assert trainer.calls[-1][1]["weight_version"] == "1"
+        assert names == [
+            "ic.start_update_weights",
+            "trainer.update_weights",
+            "ic.end_update_weights",
+            "ic.prepare_rollout",
+        ]
+        assert trainer.calls[-2][1]["weight_version"] == "1"
+        assert trainer.calls[-1][1]["rollout_id"] == 1
         assert "ic.pause_generation" not in names
 
     async def test_sync_aborts_inference_controller_on_trainer_failure(self) -> None:
@@ -179,6 +194,7 @@ class TestMilesFullFTRuntime:
             "trainer.update_weights",
             "ic.end_update_weights",
             "ic.onload_kv",
+            "ic.prepare_rollout",
         ]
 
         trainer.calls.clear()
@@ -202,6 +218,7 @@ class TestMilesFullFTRuntime:
                 "trainer.update_weights",
                 "ic.end_update_weights",
                 "ic.onload_kv",
+                "ic.prepare_rollout",
             ]
         else:
             assert names == [
@@ -211,13 +228,20 @@ class TestMilesFullFTRuntime:
                 "trainer.update_weights",
                 "ic.end_update_weights",
                 "ic.onload_kv",
+                "ic.prepare_rollout",
             ]
 
         # Return to sampling directly (without weight broadcast)
         await rt.ensure_gpu_owner("training")
         trainer.calls.clear()
         await rt.ensure_gpu_owner("sampling")
-        assert [name for name, _ in trainer.calls] == ["trainer.offload", "ic.onload_weights", "ic.onload_kv"]
+        assert [name for name, _ in trainer.calls] == [
+            "trainer.offload",
+            "ic.onload_weights",
+            "ic.onload_kv",
+            "ic.prepare_rollout",
+        ]
+        assert trainer.calls[-1][1]["rollout_id"] == 1
 
     async def test_colocate_gpu_peak_skips_onload_weights_when_offload_rollout_disabled(self) -> None:
         trainer = _FakeTrainer()
