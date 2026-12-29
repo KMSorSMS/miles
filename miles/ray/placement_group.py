@@ -122,13 +122,21 @@ class PlacementGroupInfo(NamedTuple):
     resource: str = "GPU"
 
 
-def _create_placement_group(num_gpus) -> PlacementGroupInfo:
+def _create_placement_group(
+    num_gpus: int, *, rollout_offset: int = 0, role_label_key: str | None = None
+) -> PlacementGroupInfo:
     """Create a placement group with the specified number of GPUs."""
     if num_gpus == 0:
         return PlacementGroupInfo(None, [], [])
 
     bundles = [{"GPU": 1, "CPU": 1} for _ in range(num_gpus)]
-    pg = placement_group(bundles, strategy="PACK")
+    placement_options = {}
+    if role_label_key:
+        placement_options["bundle_label_selector"] = (
+            [{role_label_key: "trainer"}] * rollout_offset
+            + [{role_label_key: "sampler"}] * (num_gpus - rollout_offset)
+        )
+    pg = placement_group(bundles, strategy="PACK", **placement_options)
     num_bundles = len(bundles)
 
     ray.get(pg.ready())
@@ -151,7 +159,13 @@ def _create_placement_group(num_gpus) -> PlacementGroupInfo:
     node_keys = _node_sort_keys((ip, rank) for ip, rank, _ in node_infos)
     gpu_ids = [(node_keys[ip], gpu_id) for ip, _, gpu_id in node_infos]
     bundle_infos = [(i, gpu_ids[i][0], gpu_ids[i][1]) for i in range(num_bundles)]
-    sorted_bundle_infos = sorted(bundle_infos, key=sort_key)
+    if role_label_key:
+        # Keep the trainer prefix and rollout suffix tied to their requested labels.
+        sorted_bundle_infos = sorted(bundle_infos[:rollout_offset], key=sort_key) + sorted(
+            bundle_infos[rollout_offset:], key=sort_key
+        )
+    else:
+        sorted_bundle_infos = sorted(bundle_infos, key=sort_key)
     pg_reordered_bundle_indices = [info[0] for info in sorted_bundle_infos]
     # Map from logical index -> physical GPU ID
     pg_reordered_gpu_ids = [gpu_ids[info[0]][1] for info in sorted_bundle_infos]
@@ -271,7 +285,21 @@ def create_placement_groups(args) -> dict[str, PlacementGroupInfo]:
         )
     else:
         logger.info(f"Creating placement group with {num_gpus} GPUs...")
-        pg_info = _create_placement_group(num_gpus)
+        role_label_key = os.environ.get("MILES_RAY_GPU_ROLE_LABEL")
+        if role_label_key:
+            if args.colocate:
+                raise ValueError("MILES_RAY_GPU_ROLE_LABEL requires separate trainer and sampler GPUs")
+            logger.info(
+                "Ray GPU placement by %s: trainer=%d, sampler=%d",
+                role_label_key,
+                rollout_offset,
+                num_gpus - rollout_offset,
+            )
+            pg_info = _create_placement_group(
+                num_gpus, rollout_offset=rollout_offset, role_label_key=role_label_key
+            )
+        else:
+            pg_info = _create_placement_group(num_gpus)
 
     ans = {
         "actor": pg_info,

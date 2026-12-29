@@ -363,3 +363,53 @@ async def test_a_file_deleted_between_resolve_and_open_is_a_404(client, service,
 
     monkeypatch.setattr(service, "download_path", download_path)
     assert (await client.get("/api/v1/external_weights/token/adapter_config.json")).status_code == 404
+
+
+async def test_allowed_api_keys_enforces_403_and_healthz_reflects_drain_or_dead_trainer(tmp_path):
+    from httpx import ASGITransport, AsyncClient
+    from miles.tinker.core.service import TinkerService
+    from miles.tinker.core.types import GatewayConfig
+    from miles.tinker.server.app import build_app
+    class _StubBackend:
+        def __init__(self):
+            self.dead = False
+
+        async def trainer_dead(self):
+            return self.dead
+
+    backend = _StubBackend()
+    cfg = GatewayConfig(
+        base_model="test/model",
+        n_slots=1,
+        checkpoint_root=str(tmp_path / "ckpts"),
+        vocab_size=32,
+        exports_tinker_names=False,
+    )
+    svc = TinkerService(backend, cfg)
+    app = build_app(svc, allowed_api_keys={"secret-team-key"})
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+        # Healthy initially
+        r_ok = await ac.get("/api/v1/healthz")
+        assert r_ok.status_code == 200
+        assert r_ok.json()["status"] == "ok"
+
+        # Missing key -> 400; wrong key -> 403; valid key -> 200
+        r_missing = await ac.get("/api/v1/server_config")
+        assert r_missing.status_code == 400
+        r_wrong = await ac.get("/api/v1/server_config", headers={"X-API-Key": "attacker-key"})
+        assert r_wrong.status_code == 403
+        r_valid = await ac.get("/api/v1/server_config", headers={"X-API-Key": "secret-team-key"})
+        assert r_valid.status_code == 200
+
+        # Dead trainer marks /healthz 503
+        backend.dead = True
+        r_dead = await ac.get("/api/v1/healthz")
+        assert r_dead.status_code == 503
+        assert "trainer" in r_dead.json()["reason"]
+        backend.dead = False
+
+        # Requesting drain marks /healthz 503 and rejects new submissions
+        svc.request_drain()
+        r_drain = await ac.get("/api/v1/healthz")
+        assert r_drain.status_code == 503
+        assert r_drain.json()["reason"] == "draining"

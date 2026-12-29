@@ -6,8 +6,9 @@ from miles.tinker.core.types import LOSS_FN_INPUTS, LOSS_INPUT_KEYS, CommandOp, 
 
 def validate_model_config(lora_config: dict, config: GatewayConfig) -> None:
     """Reject per-model settings that conflict with the fixed server adapter layout."""
-    if lora_config.get("seed") is not None:
-        raise UserInputError("lora_config.seed is not supported: adapter initialization is not per-model seedable")
+    seed = lora_config.get("seed")
+    if seed is not None and (type(seed) is not int or not -(1 << 63) <= seed <= (1 << 63) - 1):
+        raise UserInputError(f"lora_config.seed must be a 64-bit signed integer, got {seed!r}")
     layout = {
         "train_attn": config.trains_attn,
         "train_mlp": config.trains_mlp,
@@ -25,6 +26,76 @@ def validate_model_config(lora_config: dict, config: GatewayConfig) -> None:
         raise UserInputError(f"lora_config.rank must be an integer in [1, {config.max_lora_rank}], got {rank!r}")
 
 
+def validate_full_ft_model_config(lora_config: dict | None) -> None:
+    """Accept canonical lora_config=None or Tinker SDK compat alias lora_config.rank==0."""
+    if lora_config is None:
+        return
+    if not isinstance(lora_config, dict):
+        raise UserInputError(f"lora_config must be an object or null, got {type(lora_config).__name__}")
+    rank = lora_config.get("rank")
+    if type(rank) is not int or rank != 0:
+        raise UserInputError(
+            f"this gateway is running in full_ft mode and does not support LoRA (got lora_config.rank={rank!r}); "
+            "pass lora_config=None or rank=0"
+        )
+    if lora_config.get("seed") is not None:
+        raise UserInputError("lora_config.seed is not supported in full_ft mode")
+    for field in ("train_attn", "train_mlp", "train_unembed"):
+        if lora_config.get(field) is False:
+            raise UserInputError(f"lora_config.{field}=False is not supported in full_ft mode")
+
+
+def _validate_loss_fn_config(loss_fn: str, loss_fn_config: dict) -> None:
+    """Validate numeric loss_fn_config fields including optional MIS/TIS guardrails."""
+    rl_losses = ("importance_sampling", "ppo", "cispo", "dro")
+    mis_keys = ("mis_seq_low", "mis_seq_high", "mis_veto_ratio", "mis_token_low", "mis_token_high")
+    tis_keys = ("tis_clip_low", "tis_clip_high")
+
+    if loss_fn not in rl_losses:
+        bad = [k for k in (*mis_keys, *tis_keys) if k in loss_fn_config]
+        if bad:
+            raise UserInputError(f"loss_fn {loss_fn!r} does not support MIS/TIS config keys {bad}")
+    elif loss_fn != "importance_sampling":
+        bad_tis = [k for k in tis_keys if k in loss_fn_config]
+        if bad_tis:
+            raise UserInputError(
+                f"loss_fn {loss_fn!r} does not support TIS keys {bad_tis}; use importance_sampling or clip_*_threshold"
+            )
+
+    base_keys = {
+        "ppo": ("clip_low_threshold", "clip_high_threshold"),
+        "cispo": ("clip_low_threshold", "clip_high_threshold"),
+        "dro": ("beta",),
+    }.get(loss_fn, ())
+    for key in (*base_keys, *mis_keys, *tis_keys):
+        if key in loss_fn_config:
+            value = loss_fn_config[key]
+            if type(value) not in (int, float) or not math.isfinite(value):
+                raise UserInputError(f"loss_fn_config[{key!r}] must be a finite number")
+
+    for key in ("mis_seq_low", "mis_seq_high", "mis_token_high", "tis_clip_high"):
+        if key in loss_fn_config and loss_fn_config[key] <= 0:
+            raise UserInputError(f"loss_fn_config[{key!r}] must be > 0, got {loss_fn_config[key]!r}")
+    for key in ("mis_token_low", "tis_clip_low"):
+        if key in loss_fn_config and loss_fn_config[key] < 0:
+            raise UserInputError(f"loss_fn_config[{key!r}] must be >= 0, got {loss_fn_config[key]!r}")
+    if "mis_veto_ratio" in loss_fn_config and loss_fn_config["mis_veto_ratio"] <= 1.0:
+        raise UserInputError(
+            f"loss_fn_config['mis_veto_ratio'] must be > 1.0, got {loss_fn_config['mis_veto_ratio']!r}"
+        )
+    for low_key, high_key in (
+        ("mis_seq_low", "mis_seq_high"),
+        ("mis_token_low", "mis_token_high"),
+        ("tis_clip_low", "tis_clip_high"),
+    ):
+        if low_key in loss_fn_config and high_key in loss_fn_config:
+            if loss_fn_config[low_key] > loss_fn_config[high_key]:
+                raise UserInputError(
+                    f"loss_fn_config[{low_key!r}] ({loss_fn_config[low_key]}) "
+                    f"must be <= loss_fn_config[{high_key!r}] ({loss_fn_config[high_key]})"
+                )
+
+
 def validate_batch_payload(op: CommandOp, payload: dict, config: GatewayConfig) -> None:
     if not op.is_batch():
         return
@@ -40,16 +111,7 @@ def validate_batch_payload(op: CommandOp, payload: dict, config: GatewayConfig) 
     if loss_fn_config is not None:
         if not isinstance(loss_fn_config, dict):
             raise UserInputError("loss_fn_config must be an object")
-        config_keys = {
-            "ppo": ("clip_low_threshold", "clip_high_threshold"),
-            "cispo": ("clip_low_threshold", "clip_high_threshold"),
-            "dro": ("beta",),
-        }.get(payload["loss_fn"], ())
-        for key in config_keys:
-            if key in loss_fn_config:
-                value = loss_fn_config[key]
-                if type(value) not in (int, float) or not math.isfinite(value):
-                    raise UserInputError(f"loss_fn_config[{key!r}] must be a finite number")
+        _validate_loss_fn_config(payload["loss_fn"], loss_fn_config)
     total_tokens = 0
     for index, datum in enumerate(datums):
         validate_token_ids(datum["tokens"], config.vocab_size, f"datum {index}: model_input")
@@ -113,7 +175,13 @@ def validate_seq_id(value, name: str, minimum: int = 1) -> int:
 
 def validate_checkpoint_segment(segment: str) -> None:
     """Reject client path segments that could escape the checkpoint root."""
-    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", segment) is None:
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", segment) is None or ".." in segment:
+        raise UserInputError(f"invalid checkpoint path segment {segment!r}")
+
+
+def validate_model_id_segment(segment: str) -> None:
+    """Validate the model_id segment of a tinker:// URI; allows ':' for create-via-load IDs (session:train:seq)."""
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", segment) is None or ".." in segment:
         raise UserInputError(f"invalid checkpoint path segment {segment!r}")
 
 

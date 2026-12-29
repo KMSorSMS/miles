@@ -668,8 +668,12 @@ class TrainerController:
     async def forward_only(self, batch_id: int, data_ref: object_store.StoreObjectRef) -> list:
         return await self._execute_slots("forward_only", batch_id=batch_id, rollout_data_ref=data_ref)
 
-    async def load_slot(self, slot: int, rank: int, alpha: float, source: dict | None = None) -> list:
-        return await self._execute_slots("load_slot", slot=slot, rank=rank, alpha=alpha, source=source)
+    async def load_slot(
+        self, slot: int, rank: int, alpha: float, source: dict | None = None, seed: int | None = None
+    ) -> list:
+        return await self._execute_slots(
+            "load_slot", slot=slot, rank=rank, alpha=alpha, source=source, seed=seed
+        )
 
     async def save_slot(
         self, slot: int, root: str, name: str, tenant_digest: str, parametrization_fields: dict
@@ -716,6 +720,24 @@ class TrainerController:
 
     async def unload_slot(self, slot: int) -> list:
         return await self._execute_slots("unload_slot", slot=slot)
+
+    async def save_tinker_state(self, root: str, name: str, tenant_digest: str, metadata: dict) -> list:
+        return await self._execute_slots(
+            "save_tinker_state", root=root, name=name, tenant_digest=tenant_digest, metadata=metadata
+        )
+
+    async def load_tinker_state(self, path: str, load_optimizer: bool, expected_metadata: dict) -> list:
+        return await self._execute_slots(
+            "load_tinker_state", path=path, load_optimizer=load_optimizer, expected_metadata=expected_metadata
+        )
+
+    async def reset_to_base(self) -> list:
+        return await self._execute_slots("reset_to_base")
+
+    async def export_tinker_hf(self, root: str, name: str, tenant_digest: str, metadata: dict) -> list:
+        return await self._execute_slots(
+            "export_tinker_hf", root=root, name=name, tenant_digest=tenant_digest, metadata=metadata
+        )
 
     async def get_train_parallel_config(self) -> TrainParallelConfig | None:
         return (await self._execute_first_alive("get_train_parallel_config"))[0]

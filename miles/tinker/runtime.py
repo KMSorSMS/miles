@@ -46,7 +46,7 @@ def _pad_to_dp_multiple(slot_datums: list, dp_size: int) -> list:
     return slot_datums + [(slot, filler)] * (dp_size - remainder)
 
 
-def _build_train_data(slot_datums: list) -> dict:
+def _build_train_data(slot_datums: list, *, include_adapter_slots: bool = True) -> dict:
     """Miles response_lengths select label positions here, including prompt targets."""
     datums = [datum for _, datum in slot_datums]
     train_data = {
@@ -56,13 +56,42 @@ def _build_train_data(slot_datums: list) -> dict:
         "response_lengths": [datum["target_len"] for datum in datums],
         "total_lengths": [len(datum["tokens"]) for datum in datums],
         "sample_indices": list(range(len(datums))),
-        "adapter_slots": [slot for slot, _ in slot_datums],
         "dynamic_global_batch_size": len(datums),
     }
+    if include_adapter_slots:
+        train_data["adapter_slots"] = [slot for slot, _ in slot_datums]
     for datum_key, batch_key in DATUM_TO_BATCH_KEYS.items():
         if datum_key in datums[0]:
             train_data[batch_key] = [datum[datum_key] for datum in datums]
     return train_data
+
+
+def _unpack_train_outputs(worker_results: list, num_datums: int) -> list[dict] | dict:
+    by_index: dict[int, dict] = {}
+    for worker_result in worker_results:
+        if "error" in worker_result:
+            return worker_result
+        for datum_output in worker_result["per_datum"]:
+            index = int(datum_output["sample_index"])
+            if index not in by_index:
+                item = {
+                    "loss": float(datum_output["loss"]),
+                    "logprobs": datum_output["logprobs"].tolist(),
+                }
+                if "entropy" in datum_output:
+                    entropy = datum_output["entropy"]
+                    item["entropy"] = list(entropy) if isinstance(entropy, (list, tuple)) else entropy.tolist()
+                if "z_loss_sum" in datum_output:
+                    item["z_loss_sum"] = float(datum_output["z_loss_sum"])
+                if "logit_tokens" in datum_output:
+                    item["logit_tokens"] = int(datum_output["logit_tokens"])
+                if "logit_max_abs" in datum_output:
+                    item["logit_max_abs"] = float(datum_output["logit_max_abs"])
+                for mis_key in ("mis_seq_active", "mis_seq_masked", "mis_token_active", "mis_token_masked"):
+                    if mis_key in datum_output:
+                        item[mis_key] = float(datum_output[mis_key])
+                by_index[index] = item
+    return [by_index[index] for index in range(num_datums)]
 
 
 def commit_adapter(root: str, name: str, written: UncommittedAdapterDir, overwrite: bool) -> None:
@@ -75,7 +104,7 @@ def delete_retired_adapters(root: str) -> None:
 
 
 def take_checkpoint_root(checkpoint_root: str) -> TextIO:
-    """Lock the root for this gateway, then recover every adapter root under it (``<model_id>/<kind>``)."""
+    """Lock the root for this gateway, then recover every checkpoint root under it (``<model_id>/<kind>``)."""
     lock = lock_checkpoint_root(Path(checkpoint_root))
     for adapter_root in Path(checkpoint_root).glob("*/*"):
         if adapter_root.is_dir():
@@ -166,36 +195,18 @@ def classify_lora_groups(target_modules, layout: HfLoraTargets) -> dict[str, boo
     return flags
 
 
-class MilesBackend:
-    def __init__(
-        self,
-        trainer,
-        router_url: str,
-        lora_layout: HfLoraTargets,
-        dp_size: int = 1,
-        *,
-        inference_controller,
-        model_name: str,
-    ) -> None:
-        self.trainer = trainer
-        self.inference_controller = inference_controller
-        # the sglang model behind router_url; inflight adapters are loaded on its engines only
-        self.model_name = model_name
-        self.router_url = router_url
-        self.lora_layout = lora_layout
-        self.dp_size = dp_size
+class _BaseMilesRuntime:
+    """Shared datum batching, trainer RPC dispatch, and SGLang HTTP sampling."""
 
-    def lora_groups(self, target_modules) -> dict[str, bool]:
-        return classify_lora_groups(target_modules, self.lora_layout)
+    _include_adapter_slots: bool = True
+
+    def __init__(self, trainer, router_url: str, dp_size: int = 1) -> None:
+        self.trainer = trainer
+        self.router_url = router_url
+        self.dp_size = dp_size
 
     async def trainer_dead(self) -> bool:
         return await self.trainer.has_errored_cell()
-
-    async def load_slot(self, slot: int, rank: int, alpha: float, source: dict | None = None) -> dict | None:
-        return _slot_failure(await self.trainer.load_slot(slot, rank, alpha, source=source))
-
-    async def unload_slot(self, slot: int) -> dict | None:
-        return _slot_failure(await self.trainer.unload_slot(slot))
 
     async def forward_backward(
         self, batch_id: int, slot_datums: list, loss_fn: str, loss_fn_config: dict
@@ -210,22 +221,14 @@ class MilesBackend:
     async def _execute_batch(
         self, method: str, batch_id: int, slot_datums: list, loss_fn: str, loss_fn_config: dict
     ) -> list[dict] | dict:
-        train_data = _build_train_data(_pad_to_dp_multiple(slot_datums, self.dp_size))
+        train_data = _build_train_data(
+            _pad_to_dp_multiple(slot_datums, self.dp_size),
+            include_adapter_slots=self._include_adapter_slots,
+        )
         train_data["loss_fn"] = loss_fn
         train_data["loss_fn_config"] = loss_fn_config
         worker_results = await self._call_trainer(method, batch_id, train_data)
-        by_index: dict[int, dict] = {}
-        for worker_result in worker_results:
-            if "error" in worker_result:
-                return worker_result
-            for datum_output in worker_result["per_datum"]:
-                index = int(datum_output["sample_index"])
-                if index not in by_index:
-                    by_index[index] = {
-                        "loss": float(datum_output["loss"]),
-                        "logprobs": datum_output["logprobs"].tolist(),
-                    }
-        return [by_index[index] for index in range(len(slot_datums))]
+        return _unpack_train_outputs(worker_results, len(slot_datums))
 
     async def _call_trainer(self, method: str, batch_id: int, train_data: dict) -> list:
         store = object_store.get_instance()
@@ -241,72 +244,14 @@ class MilesBackend:
         worker_results = await self.trainer.optim_step(adam_params_by_slot=adam_params_by_slot)
         return worker_results[0]
 
-    async def save_slot(
-        self, slot: int, root: str, name: str, tenant_digest: str, parametrization_fields: dict
-    ) -> UncommittedAdapterDir:
-        """The uncommitted state every rank agreed on; a failed save raises."""
-        worker_results = await self.trainer.save_slot(
-            slot=slot,
-            root=root,
-            name=name,
-            tenant_digest=tenant_digest,
-            parametrization_fields=parametrization_fields,
-        )
-        return worker_results[0]
-
-    async def export_slot(
-        self, slot: int, root: str, name: str, tenant_digest: str, parametrization_fields: dict
-    ) -> UncommittedAdapterDir:
-        """The uncommitted export every rank agreed on; a worker failure raises out of the trainer call."""
-        results = await self.trainer.export_slot(
-            slot=slot,
-            root=root,
-            name=name,
-            tenant_digest=tenant_digest,
-            parametrization_fields=parametrization_fields,
-        )
-        return results[0]
-
-    async def export_external(
-        self,
-        slot: int,
-        root: str,
-        name: str,
-        tenant_digest: str,
-        parametrization_fields: dict,
-        age_encryption_recipients: list[str],
-    ) -> UncommittedAdapterDir:
-        worker_results = await self.trainer.export_external_slot(
-            slot=slot,
-            root=root,
-            name=name,
-            tenant_digest=tenant_digest,
-            parametrization_fields=parametrization_fields,
-            age_encryption_recipients=age_encryption_recipients,
-        )
-        return worker_results[0]
-
-    commit_adapter = staticmethod(commit_adapter)
-    delete_retired_adapters = staticmethod(delete_retired_adapters)
-    resolve_adapter = staticmethod(resolve_adapter)
-    resolve_checkpoint_files = staticmethod(resolve_checkpoint_files)
-    delete_adapter = staticmethod(delete_adapter)
-
     # -------- sampling --------
 
-    async def engine_keys(self) -> frozenset[str]:
-        return frozenset(await self.inference_controller.get_engine_keys(self.model_name))
-
-    async def publish_adapter(self, lora_name: str, lora_path: str) -> dict:
-        """Load the adapter on every engine, over the one already under that name."""
-        errors = await self.inference_controller.upsert_lora_adapter(self.model_name, lora_name, lora_path)
-        failed = {engine: error for engine, error in errors.items() if error is not None}
-        if failed:
-            return {"error": f"engines could not load {lora_name!r}: {failed}"}
-        return {"engine_keys": frozenset(errors)}
-
     async def sample(
-        self, payload: dict, lora_name: str | None, lora_path: str | None = None, kv_namespace: str | None = None
+        self,
+        payload: dict,
+        lora_name: str | None = None,
+        lora_path: str | None = None,
+        kv_namespace: str | None = None,
     ) -> dict:
         request = self._generate_request(payload, lora_name, lora_path)
         if kv_namespace is not None:
@@ -369,16 +314,118 @@ class MilesBackend:
         return request
 
 
+class MilesBackend(_BaseMilesRuntime):
+    """Multi-LoRA Miles runtime."""
+
+    _include_adapter_slots = True
+
+    def __init__(
+        self,
+        trainer,
+        router_url: str,
+        lora_layout: HfLoraTargets,
+        dp_size: int = 1,
+        *,
+        inference_controller=None,
+        model_name: str | None = None,
+    ) -> None:
+        super().__init__(trainer, router_url, dp_size=dp_size)
+        self.inference_controller = inference_controller
+        # the sglang model behind router_url; inflight adapters are loaded on its engines only
+        self.model_name = model_name
+        self.lora_layout = lora_layout
+
+    def lora_groups(self, target_modules) -> dict[str, bool]:
+        return classify_lora_groups(target_modules, self.lora_layout)
+
+    async def load_slot(
+        self, slot: int, rank: int, alpha: float, source: dict | None = None, seed: int | None = None
+    ) -> dict | None:
+        return _slot_failure(await self.trainer.load_slot(slot, rank, alpha, source=source, seed=seed))
+
+    async def unload_slot(self, slot: int) -> dict | None:
+        return _slot_failure(await self.trainer.unload_slot(slot))
+
+    async def save_slot(
+        self, slot: int, root: str, name: str, tenant_digest: str, parametrization_fields: dict
+    ) -> UncommittedAdapterDir:
+        """The uncommitted state every rank agreed on; a failed save raises."""
+        worker_results = await self.trainer.save_slot(
+            slot=slot,
+            root=root,
+            name=name,
+            tenant_digest=tenant_digest,
+            parametrization_fields=parametrization_fields,
+        )
+        return worker_results[0]
+
+    async def export_slot(
+        self, slot: int, root: str, name: str, tenant_digest: str, parametrization_fields: dict
+    ) -> UncommittedAdapterDir:
+        """The uncommitted export every rank agreed on; a worker failure raises out of the trainer call."""
+        results = await self.trainer.export_slot(
+            slot=slot,
+            root=root,
+            name=name,
+            tenant_digest=tenant_digest,
+            parametrization_fields=parametrization_fields,
+        )
+        return results[0]
+
+    async def export_external(
+        self,
+        slot: int,
+        root: str,
+        name: str,
+        tenant_digest: str,
+        parametrization_fields: dict,
+        age_encryption_recipients: list[str],
+    ) -> UncommittedAdapterDir:
+        worker_results = await self.trainer.export_external_slot(
+            slot=slot,
+            root=root,
+            name=name,
+            tenant_digest=tenant_digest,
+            parametrization_fields=parametrization_fields,
+            age_encryption_recipients=age_encryption_recipients,
+        )
+        return worker_results[0]
+
+    async def engine_keys(self) -> frozenset[str]:
+        return frozenset(await self.inference_controller.get_engine_keys(self.model_name))
+
+    async def publish_adapter(self, lora_name: str, lora_path: str) -> dict:
+        """Load the adapter on every engine, over the one already under that name."""
+        errors = await self.inference_controller.upsert_lora_adapter(self.model_name, lora_name, lora_path)
+        failed = {engine: error for engine, error in errors.items() if error is not None}
+        if failed:
+            return {"error": f"engines could not load {lora_name!r}: {failed}"}
+        return {"engine_keys": frozenset(errors)}
+
+    commit_adapter = staticmethod(commit_adapter)
+    delete_retired_adapters = staticmethod(delete_retired_adapters)
+    resolve_adapter = staticmethod(resolve_adapter)
+    resolve_checkpoint_files = staticmethod(resolve_checkpoint_files)
+    delete_adapter = staticmethod(delete_adapter)
+
+
 def _slot_failure(worker_results: list) -> dict | None:
     return next((result for result in worker_results if result is not None), None)
 
 
+_SAMPLE_SEED_STRIDE = 0x9E3779B97F4A7C15
+
+
 def _with_sample_seed(request: dict, index: int) -> dict:
-    """Give each sample a distinct seed when the caller pins the request seed."""
+    """Give each sample a distinct non-negative 63-bit seed when the caller pins the request seed.
+
+    Kept in [0, 2**63 - 1] so derived seeds satisfy both Rust sglang-router (u64) and
+    SGLang Python SamplingParams (signed int64).
+    """
     request = dict(request)
     params = dict(request["sampling_params"])
-    if (seed := params.get("sampling_seed")) is not None:
-        params["sampling_seed"] = seed + index
+    if (seed := params.get("sampling_seed")) is not None and (index > 0 or seed < 0 or seed >= (1 << 63)):
+        params["sampling_seed"] = (seed + index * _SAMPLE_SEED_STRIDE) & 0x7FFFFFFFFFFFFFFF
     request["sampling_params"] = params
     return request
 
@@ -410,3 +457,18 @@ def _to_sequence(response: dict) -> dict:
         "logprobs": [entry[0] for entry in output_token_logprobs],
         "stop_reason": "length" if finish == "length" else "stop",
     }
+
+
+# Compatibility re-exports for modularized Full-FT runtime and server config helpers.
+from miles.tinker.full_ft_runtime import (  # noqa: E402, F401
+    FULL_FT_MANIFEST_FILENAME,
+    MilesFullFTRuntime,
+    commit_metadata_checkpoint,
+    commit_staged_checkpoint,
+    resolve_full_ft_checkpoint,
+)
+from miles.tinker.server_config import (  # noqa: E402, F401
+    SERVER_FINGERPRINT_FILENAME,
+    build_tinker_server_config,
+    write_tinker_audit_report,
+)

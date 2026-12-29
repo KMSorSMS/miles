@@ -4,7 +4,11 @@ import os
 from collections.abc import Callable
 from pathlib import Path
 
-from miles.tinker.core.input_validation import validate_checkpoint_metadata, validate_checkpoint_segment
+from miles.tinker.core.input_validation import (
+    validate_checkpoint_metadata,
+    validate_checkpoint_segment,
+    validate_model_id_segment,
+)
 from miles.tinker.core.types import GatewayConfig, ModelRecord, OwnershipError, UserInputError
 
 
@@ -17,8 +21,8 @@ def parse_tinker_path(path: str) -> tuple[str, str, str]:
     parts = path.removeprefix("tinker://").split("/")
     if len(parts) != 3 or parts[1] not in CHECKPOINT_KINDS:
         raise UserInputError(f"malformed tinker path: {path!r}")
-    for segment in parts:
-        validate_checkpoint_segment(segment)
+    validate_model_id_segment(parts[0])
+    validate_checkpoint_segment(parts[2])
     return parts[0], parts[1], parts[2]
 
 

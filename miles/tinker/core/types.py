@@ -7,6 +7,7 @@ Its target_len counts every label position, including prompt positions; loss inp
 import asyncio
 from dataclasses import dataclass, field
 from enum import Enum
+from typing import Literal
 
 
 class CommandOp(str, Enum):
@@ -62,6 +63,8 @@ class GatewayConfig:
     vocab_size: int
     # the model family's official Tinker names were checked; save_weights_external is refused otherwise
     exports_tinker_names: bool
+    training_mode: Literal["lora", "full_ft"] = "lora"
+    sampler_drain_timeout_s: float = 300.0
     max_datums_per_request: int = 1024
     max_tokens_per_datum: int = 32768
     max_tokens_per_sample: int = 32768
@@ -83,6 +86,10 @@ class GatewayConfig:
     supports_inflight: bool = True
     lease_timeout_s: float = 300.0  # sessions stale beyond this lose their sampling, models, and slots
     batch_token_budget: int = 262_144  # packing bound per BatchUnit
+    deterministic: bool = False
+    default_lora_seed: int | None = None
+    # Sanitized snapshot of serve_tinker.py startup configuration, hardware, and versions.
+    server_config: dict | None = None
 
 
 @dataclass
@@ -120,9 +127,13 @@ class ModelRecord:
     tenant: str
     slot: int
     base_model: str
-    lora_rank: int
-    lora_alpha: float
+    lora_rank: int | None
+    lora_alpha: float | None
     create_request_id: str
+    lora_seed: int | None = None
+    is_lora: bool = True
+    user_metadata: dict | None = None
+    optim_step: int = 0
     request_id_by_seq: dict[int, str] = field(default_factory=dict)
     slot_initialized: bool = False
     # failed publications burn their version number, leaving gaps
@@ -146,4 +157,5 @@ class SamplingSessionRecord:
     # kind="inflight": (its training model, the inflight save this session must at least sample); model_path is None.
     # The record, not the model id: like a snapshot session, it keeps sampling after its model closes
     inflight: tuple[ModelRecord, int] | None = None
+    weight_version: int | None = None
     samples_by_seq: dict[int, tuple[str, list[str]]] = field(default_factory=dict)

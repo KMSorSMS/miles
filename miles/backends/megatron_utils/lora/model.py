@@ -7,12 +7,9 @@ from contextlib import nullcontext
 from megatron.core.distributed import DistributedDataParallel as DDP
 
 from miles.backends.megatron_utils.lora.bridge_adapter_slots import BridgeAdapterSlots
+from miles.backends.megatron_utils.lora.native.checkpoint import NativeAdapterSlots
 from miles.backends.megatron_utils.lora.optimizer import SlotOptimizer, accumulate_gradients, step_slot_optimizers
-from miles.backends.megatron_utils.model import run_forward_backward_pass, setup_train_iteration_config
-from miles.backends.training_utils.data.rollout import get_data_iterator
-from miles.backends.training_utils.metrics.log_utils import aggregate_train_losses
-from miles.backends.training_utils.parallel import get_parallel_state
-from miles.utils.dumper_utils import DumperMegatronUtil, DumperPhase
+from miles.backends.megatron_utils.tinker_model import run_tinker_forward_backward
 from miles.utils.types import RolloutBatch
 
 
@@ -20,39 +17,22 @@ def run_forward_backward(
     args: Namespace,
     batch_id: int,
     model: Sequence[DDP],
-    adapter_slots: BridgeAdapterSlots,
+    adapter_slots: BridgeAdapterSlots | NativeAdapterSlots,
     rollout_data: RolloutBatch,
     *,
     forward_only: bool = False,
 ) -> dict:
-    data_iterator, num_microbatches = get_data_iterator(args, model, rollout_data)
-    assert len(num_microbatches) == 1, "a work unit is a single forward/backward pass"
-
-    for iterator in data_iterator:
-        iterator.reset()
-    for model_chunk in model:
-        model_chunk.train()
-    # disable_optimizer: bf16 loss scaling is the identity, so the pass needs no optimizer
-    setup_train_iteration_config(args, model, None, disable_optimizer=True)
-
-    dumper_phase_util = DumperMegatronUtil(args, model, DumperPhase.FWD_BWD, rollout_id=batch_id)
-    with nullcontext() if forward_only else accumulate_gradients(model):
-        losses_reduced = run_forward_backward_pass(
-            args,
-            dumper_phase_util,
-            data_iterator,
-            model,
-            num_microbatches[0],
-            num_rollouts=None,
-            forward_only=forward_only,
-            adapter_slots=adapter_slots,
-        )
-    per_datum_outputs = [output for microbatch in losses_reduced for output in microbatch["per_datum"]]
-    dumper_phase_util.finalize(model)
-
-    if get_parallel_state().is_pp_last_stage:
-        return {"metrics": aggregate_train_losses(losses_reduced, None), "per_datum": per_datum_outputs}
-    return {"metrics": {}, "per_datum": per_datum_outputs}
+    return run_tinker_forward_backward(
+        args,
+        batch_id,
+        model,
+        rollout_data,
+        forward_only=forward_only,
+        adapter_slots=adapter_slots,
+        optimizer=None,
+        defer_grad_finalize=False,
+        grad_context=nullcontext() if forward_only else accumulate_gradients(model),
+    )
 
 
 def optim_step(
@@ -64,11 +44,16 @@ def optim_step(
 
 
 def load_slot(
-    args: Namespace, model: Sequence[DDP], adapter_slots: BridgeAdapterSlots, slot: int, rank: int, alpha: float
+    args: Namespace,
+    model: Sequence[DDP],
+    adapter_slots: BridgeAdapterSlots | NativeAdapterSlots,
+    slot: int,
+    rank: int,
+    alpha: float,
+    seed: int | None = None,
 ) -> SlotOptimizer:
-    # the gateway takes no per-adapter seed
-    adapter_slots.init(slot, rank, alpha, seed=None)
-    slot_optimizer = SlotOptimizer(args, model, slot, adapter_slots.slot_parameters(slot))
+    adapter_slots.init(slot, rank, alpha, seed=seed)
+    slot_optimizer = SlotOptimizer(args, model, slot, adapter_slots.slot_parameters(slot), rank=rank)
     slot_optimizer.zero_grads()
     return slot_optimizer
 

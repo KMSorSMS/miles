@@ -1,6 +1,10 @@
 import asyncio
+import os
+import signal
 import logging
+from argparse import Namespace
 from contextlib import suppress
+from types import SimpleNamespace
 
 import uvicorn
 
@@ -11,11 +15,14 @@ from miles.ray.specs.inference import compute_router_providers, create_inference
 from miles.ray.specs.train import ACTOR_ROLE, compute_trainer_configs
 from miles.ray.train.init_request import TrainerControllerInitRequest
 from miles.tinker.arguments import configure_tinker_args, validate_tinker_args
+from miles.tinker.core.full_ft_backend import FullFTGatewayBackend
 from miles.tinker.core.service import TinkerService
 from miles.tinker.core.types import GatewayConfig
+from miles.tinker.full_ft_runtime import MilesFullFTRuntime
 from miles.tinker.runtime import MilesBackend, take_checkpoint_root
 from miles.tinker.server.app import build_app
 from miles.tinker.server.encoding import assert_installed_sdk_version
+from miles.tinker.server_config import build_tinker_server_config, write_tinker_audit_report
 from miles.utils.args.trainer_utils import compute_trainer_ckpt_load_config
 from miles.utils.arguments import parse_args
 from miles.utils.async_utils import Disposer, with_disposer
@@ -29,13 +36,19 @@ logger = logging.getLogger(__name__)
 
 async def serve(args, *, disposer: Disposer):
     assert_installed_sdk_version()
-    assert args.multi_lora, "serve_tinker requires --multi-lora-n-adapters > 0"
+    mode = args.tinker_training_mode
+    if mode == "lora":
+        assert args.multi_lora, "serve_tinker requires --multi-lora-n-adapters > 0"
     validate_tinker_args(args)
     trainer_configs = compute_trainer_configs(args)
     [actor_config] = [config for config in trainer_configs if config.role == ACTOR_ROLE]
     ckpt_load_config = compute_trainer_ckpt_load_config(args, actor_config)
     assert ckpt_load_config is not None
-    assert ckpt_load_config.load == args.hf_checkpoint, "Tinker trainers and engines must load the same frozen HF base"
+    assert args.hf_checkpoint is not None, "Tinker requires --hf-checkpoint"
+    if mode == "lora" and args.megatron_to_hf_mode == "bridge":
+        assert ckpt_load_config.load == args.hf_checkpoint, "Tinker trainers and engines must load the same frozen HF base"
+    else:
+        assert ckpt_load_config.load is not None, "Tinker --megatron-to-hf-mode raw requires --ref-load <torch_dist>"
     full_hf_config = load_hf_config(args.hf_checkpoint)
     hf_config = full_hf_config.get_text_config()
     max_tokens_per_datum = hf_config.max_position_embeddings
@@ -77,28 +90,6 @@ async def serve(args, *, disposer: Disposer):
     await trainer.init(trainer_request)
     disposer.add(trainer)
 
-    lora_layout = get_hf_lora_targets(full_hf_config.to_dict())
-    config = GatewayConfig(
-        base_model=args.tinker_base_model or args.hf_checkpoint,
-        n_slots=args.multi_lora_n_adapters,
-        checkpoint_root=args.tinker_checkpoint_root,
-        public_url=args.tinker_public_url,
-        vocab_size=hf_config.vocab_size,
-        exports_tinker_names=bool(lora_layout.tinker_name_renames),
-        max_tokens_per_datum=max_tokens_per_datum,
-        max_tokens_per_sample=max_tokens_per_sample,
-        lora_alpha=args.lora_alpha,
-        lora_type=args.lora_type,
-        experts_shared_outer_loras=args.experts_shared_outer_loras,
-        base_model_fingerprint=base_model_fingerprint(hf_config.to_dict()),
-        max_lora_rank=args.lora_rank,
-        trains_attn="attn" in args.tinker_lora_groups,
-        trains_mlp="mlp" in args.tinker_lora_groups,
-        trains_unembed="unembed" in args.tinker_lora_groups,
-        # sglang rewrites a loaded adapter's slot in place only without pipeline parallelism; other models' engines
-        # never serve the gateway
-        supports_inflight=all(group.pp_size == 1 for group in args.sglang.models[0].server_groups),
-    )
     router_url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}"
     actor_world_size = args.actor_num_nodes * args.actor_num_gpus_per_node
     dp_size = actor_world_size // (
@@ -106,37 +97,182 @@ async def serve(args, *, disposer: Disposer):
         * args.raw_megatron.base_args["pipeline_model_parallel_size"]
         * args.raw_megatron.base_args["context_parallel_size"]
     )
-    service = TinkerService(
-        MilesBackend(
-            trainer,
-            router_url,
-            lora_layout,
-            dp_size=dp_size,
-            inference_controller=inference_controller,
-            # resolve_router_addrs sets sglang_router_ip/port to the first model's router
-            model_name=args.sglang.models[0].name,
-        ),
-        config,
+
+    deterministic = (
+        bool(vars(args).get("tinker_deterministic", False))
+        if isinstance(args, (Namespace, SimpleNamespace))
+        else bool(args.tinker_deterministic)
     )
+    gateway_deterministic = deterministic or (
+        bool(vars(args).get("tinker_gateway_deterministic", False))
+        if isinstance(args, (Namespace, SimpleNamespace))
+        else bool(args.tinker_gateway_deterministic)
+    )
+    save_audit_report = (
+        bool(vars(args).get("tinker_save_audit_report", False))
+        if isinstance(args, (Namespace, SimpleNamespace))
+        else bool(args.tinker_save_audit_report)
+    )
+    default_lora_seed = (
+        vars(args).get("seed", args.raw_megatron.base_args.get("seed"))
+        if isinstance(args, (Namespace, SimpleNamespace))
+        else args.seed
+    )
+    base_model_name = args.tinker_base_model or args.hf_checkpoint
+    base_fp = base_model_fingerprint(hf_config.to_dict())
+    server_cfg = build_tinker_server_config(
+        args,
+        dp_size=dp_size,
+        base_model=base_model_name,
+        base_model_fingerprint_value=base_fp,
+        max_tokens_per_datum=max_tokens_per_datum,
+        max_tokens_per_sample=max_tokens_per_sample,
+    )
+    if save_audit_report:
+        try:
+            audit_path = write_tinker_audit_report(
+                args,
+                checkpoint_root=args.tinker_checkpoint_root,
+                dp_size=dp_size,
+                base_model=base_model_name,
+                base_model_fingerprint_value=base_fp,
+            )
+            logger.info("Wrote Tinker server audit report to %s", audit_path)
+        except Exception:
+            logger.warning("Failed to write Tinker server audit report", exc_info=True)
+
+    if mode == "lora":
+        lora_layout = get_hf_lora_targets(full_hf_config.to_dict())
+        config = GatewayConfig(
+            base_model=base_model_name,
+            n_slots=args.multi_lora_n_adapters,
+            checkpoint_root=args.tinker_checkpoint_root,
+            public_url=args.tinker_public_url,
+            vocab_size=hf_config.vocab_size,
+            exports_tinker_names=bool(lora_layout.tinker_name_renames),
+            training_mode="lora",
+            max_tokens_per_datum=max_tokens_per_datum,
+            max_tokens_per_sample=max_tokens_per_sample,
+            lora_alpha=args.lora_alpha,
+            lora_type=args.lora_type,
+            experts_shared_outer_loras=args.experts_shared_outer_loras,
+            base_model_fingerprint=base_fp,
+            max_lora_rank=args.lora_rank,
+            trains_attn="attn" in args.tinker_lora_groups,
+            trains_mlp="mlp" in args.tinker_lora_groups,
+            trains_unembed="unembed" in args.tinker_lora_groups,
+            # sglang rewrites a loaded adapter's slot in place only without pipeline parallelism; other models' engines
+            # never serve the gateway
+            supports_inflight=all(group.pp_size == 1 for group in args.sglang.models[0].server_groups),
+            deterministic=gateway_deterministic,
+            default_lora_seed=default_lora_seed,
+            server_config=server_cfg,
+        )
+        service = TinkerService(
+            MilesBackend(
+                trainer,
+                router_url,
+                lora_layout,
+                dp_size=dp_size,
+                inference_controller=inference_controller,
+                # resolve_router_addrs sets sglang_router_ip/port to the first model's router
+                model_name=args.sglang.models[0].name,
+            ),
+            config,
+        )
+    else:
+        config = GatewayConfig(
+            base_model=base_model_name,
+            n_slots=1,
+            checkpoint_root=args.tinker_checkpoint_root,
+            public_url=args.tinker_public_url,
+            vocab_size=hf_config.vocab_size,
+            exports_tinker_names=False,
+            training_mode="full_ft",
+            sampler_drain_timeout_s=args.tinker_sampler_drain_timeout_s,
+            max_tokens_per_datum=max_tokens_per_datum,
+            max_tokens_per_sample=max_tokens_per_sample,
+            base_model_fingerprint=base_fp,
+            max_lora_rank=0,
+            trains_attn=True,
+            trains_mlp=True,
+            trains_unembed=True,
+            supports_inflight=False,
+            deterministic=gateway_deterministic,
+            default_lora_seed=default_lora_seed,
+            server_config=server_cfg,
+        )
+        runtime = MilesFullFTRuntime(
+            trainer,
+            inference_controller,
+            router_url,
+            dp_size=dp_size,
+            colocate=bool(args.colocate),
+            offload_train=bool(args.offload_train),
+            offload_rollout=bool(args.offload_rollout),
+            offload_rollout_level=args.offload_rollout_level,
+            colocate_memory_peak_device=args.colocate_memory_peak_device,
+            pause_generation_mode=args.pause_generation_mode,
+        )
+        # Sync initial weights so SGLang cells exit StatePendingWeights and register with router.
+        await runtime.initial_weight_sync()
+        service = TinkerService(FullFTGatewayBackend(runtime, config), config)
 
     server = uvicorn.Server(
         uvicorn.Config(
             build_app(service), host=args.tinker_server_host, port=args.tinker_server_port, log_level="info"
         )
     )
-    logger.info(f"tinker gateway serving {config.base_model} on :{args.tinker_server_port}")
+    logger.info(f"tinker gateway ({mode}) serving {config.base_model} on :{args.tinker_server_port}")
     # supervise both: a crashed dispatcher must take the HTTP server down with it,
     # not keep answering /healthz while every training future pends forever
     service_task = asyncio.create_task(service.run())
     server_task = asyncio.create_task(server.serve())
+    drain_timeout_s = max(1.0, float(os.environ.get("TINKER_SHUTDOWN_DRAIN_TIMEOUT_S", "60")))
+
+    loop = asyncio.get_running_loop()
+    installed_sigs: list[signal.Signals] = []
+
+    def _on_shutdown_signal(sig: signal.Signals) -> None:
+        logger.warning(
+            "tinker gateway received %s; requesting graceful drain (timeout=%.1fs)",
+            sig.name,
+            drain_timeout_s,
+        )
+        service.request_drain()
+        server.should_exit = True
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, _on_shutdown_signal, sig)
+            installed_sigs.append(sig)
+        except (NotImplementedError, RuntimeError):
+            pass
+
     try:
         done, _ = await asyncio.wait({service_task, server_task}, return_when=asyncio.FIRST_COMPLETED)
         for task in done:
             task.result()
     finally:
+        for sig in installed_sigs:
+            with suppress(Exception):
+                loop.remove_signal_handler(sig)
+        # Allow any in-flight save_state / optim_step unit to finish cleanly before cancelling.
+        server.should_exit = True
+        service.request_drain()
+        if not service_task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(service_task), timeout=drain_timeout_s)
+            except TimeoutError:
+                logger.warning(
+                    "tinker gateway drain timed out after %.1fs; cancelling dispatcher", drain_timeout_s
+                )
+            except Exception:
+                pass
         for task in (service_task, server_task):
-            task.cancel()
-            with suppress(asyncio.CancelledError):
+            if not task.done():
+                task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
                 await task
 
 
