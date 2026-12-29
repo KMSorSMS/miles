@@ -212,6 +212,12 @@ class TestTinkerFullFTArguments:
         monkeypatch.setenv("LOCAL_RANK", "0")
         monkeypatch.setenv("CUDA_DEVICE_MAX_CONNECTIONS", "1")
         monkeypatch.setenv("MILES_SCRIPT_ENV_REPORT", "")
+        import torch
+
+        if not torch.cuda.is_available():
+            import megatron.training.arguments as megatron_args_mod
+
+            monkeypatch.setattr(megatron_args_mod, "get_device_arch_version", lambda: 9, raising=False)
         monkeypatch.setattr(
             "sys.argv",
             [
